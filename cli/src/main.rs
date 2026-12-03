@@ -30,7 +30,7 @@ use url::Url;
 #[command(
     name = "heddobureika-cli",
     version,
-    about = "Admin and simulation tools for heddobureika rooms"
+    about = "Admin tools for heddobureika rooms"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -148,8 +148,26 @@ struct AdminRoomArgs {
 
 struct UploadPlan {
     path: PathBuf,
+    bytes: Vec<u8>,
     pieces: Option<u32>,
     seed: Option<u32>,
+}
+
+/// Reads and size-checks the upload up front, so a bad path or an oversized
+/// file fails before any room has been created.
+fn read_upload_file(path: &std::path::Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(path)
+        .map_err(|err| err_msg(format!("failed to read {}: {err}", path.display())))?;
+    if bytes.is_empty() {
+        return Err(err_msg("puzzle file is empty"));
+    }
+    if bytes.len() > PRIVATE_UPLOAD_MAX_BYTES as usize {
+        return Err(err_msg(format!(
+            "upload exceeds limit (max {} bytes)",
+            PRIVATE_UPLOAD_MAX_BYTES
+        )));
+    }
+    Ok(bytes)
 }
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -419,6 +437,7 @@ async fn create_room(
     }
 
     let (create_spec, upload_plan) = if let Some(path) = puzzle_file {
+        let bytes = read_upload_file(&path)?;
         (
             PuzzleSpec {
                 image_ref: PuzzleImageRef::BuiltIn {
@@ -429,7 +448,12 @@ async fn create_room(
                 topology: None,
                 shape_seed: None,
             },
-            Some(UploadPlan { path, pieces, seed }),
+            Some(UploadPlan {
+                path,
+                bytes,
+                pieces,
+                seed,
+            }),
         )
     } else {
         (
@@ -467,7 +491,12 @@ async fn create_room(
     wait_for_admin_ack(&mut read, Duration::from_secs(30)).await?;
 
     if let Some(plan) = upload_plan {
-        upload_private_file(&mut write, &mut read, plan).await?;
+        if let Err(err) = upload_private_file(&mut write, &mut read, plan).await {
+            // The room exists by now, with the catalog puzzle; say so, or the
+            // caller is left with a live room it cannot name or delete.
+            eprintln!("upload failed; room {room_id} was created with puzzle {puzzle}");
+            return Err(err);
+        }
     }
 
     println!("room_id: {room_id}");
@@ -505,17 +534,7 @@ async fn upload_private_file(
     read: &mut WsRead,
     plan: UploadPlan,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = std::fs::read(&plan.path)?;
-    if bytes.is_empty() {
-        return Err(err_msg("puzzle file is empty"));
-    }
-    if bytes.len() > PRIVATE_UPLOAD_MAX_BYTES as usize {
-        return Err(err_msg(format!(
-            "upload exceeds limit (max {} bytes)",
-            PRIVATE_UPLOAD_MAX_BYTES
-        )));
-    }
-
+    let bytes = &plan.bytes;
     let mime = MimeGuess::from_path(&plan.path)
         .first_or_octet_stream()
         .to_string();

@@ -180,16 +180,20 @@ fn schedule_multiplayer_retry(reason: FailReason) {
                 }
                 let config = state.config.as_ref()?;
                 let url = app_router::build_room_probe_url(&config.room_id)?;
-                Some((url, config.resumed))
+                Some((url, config.resumed, config.room_id.clone()))
             });
-            let Some((url, resumed)) = probe else {
+            let Some((url, resumed, room_id)) = probe else {
                 // No probe target (not multiplayer any more, or no ws base):
                 // preserve the previous behaviour and just back off.
                 multiplayer_backoff_retry();
                 return;
             };
             spawn_local(async move {
-                if probe_room_gone(&url, resumed).await {
+                let gone = probe_room_gone(&url, resumed).await;
+                if !is_current_room(&room_id) {
+                    return;
+                }
+                if gone {
                     multiplayer_fail_to_local();
                 } else {
                     multiplayer_backoff_retry();
@@ -197,6 +201,31 @@ fn schedule_multiplayer_retry(reason: FailReason) {
             });
         }
     }
+}
+
+/// A connection was established, so the next drop starts the backoff from
+/// the beginning. Without this the attempts of unrelated drops add up over a
+/// long session until one of them gives up on the room.
+pub(crate) fn note_connected() {
+    STATE.with(|slot| {
+        if let Ok(mut state) = slot.try_borrow_mut() {
+            state.retry_attempts = 0;
+        }
+    });
+}
+
+/// Whether `room_id` is still the room this session is connecting to. Async
+/// continuations check it so a result for a room the user has since left
+/// cannot tear down the connection to the new one.
+fn is_current_room(room_id: &str) -> bool {
+    STATE.with(|slot| {
+        let state = slot.borrow();
+        state.active == ActiveSync::Multiplayer
+            && state
+                .config
+                .as_ref()
+                .is_some_and(|config| config.room_id == room_id)
+    })
 }
 
 fn multiplayer_backoff_retry() {
@@ -724,6 +753,12 @@ pub(crate) fn dispatch_view_action(core: &AppCore, action: CoreAction, apply_cor
         return;
     }
     if should_block_actions() && !matches!(action, CoreAction::SetHovered { .. }) {
+        // A release still has to end the drag, even though nothing can be
+        // sent: otherwise the piece stays glued to the pointer once the
+        // connection is back. The next server state restores its position.
+        if apply_core && matches!(action, CoreAction::DragEnd { .. }) {
+            core.cancel_drag();
+        }
         return;
     }
     if should_block_owned_action(core, &action) {

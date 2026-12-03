@@ -1,6 +1,6 @@
 # Experimental P2P transport
 
-`heddobureika-p2p` connects one host and one guest using iroh 1.3. Both players'
+`heddobureika-p2p` connects one host and one guest using iroh 1.4. Both players'
 commands run through `heddobureika-session`; the host supplies canonical state.
 The app exposes this as **P2P (experimental)** under advanced host settings.
 Server remains the default. Enable the app's `experimental-p2p` Cargo feature

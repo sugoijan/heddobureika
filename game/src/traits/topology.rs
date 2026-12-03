@@ -10,6 +10,38 @@ use crate::rotation_step::{StepDirection, SymmetryStrength, next_step_canonical}
 use crate::topology::{RelativePose, TopologySpec};
 use crate::units::{AngleDeg, LengthMm};
 
+/// Every piece's extent as the default [`PuzzleTopology::piece_extent_mm`]
+/// defines it, computed in one pass over the edges. That default scans all
+/// edges on each call, so asking it about every piece (as fitting depth does
+/// on each pick-up) is quadratic; topologies that keep the default definition
+/// cache this table and answer from it.
+pub fn piece_extents_from_edges<T: PuzzleTopology + ?Sized>(
+    topology: &T,
+) -> Box<[(LengthMm, LengthMm)]> {
+    let mut extents = vec![(0.0_f32, 0.0_f32); topology.piece_count() as usize];
+    for idx in 0..topology.edge_count() {
+        let (a, b) = topology.edge_endpoints(EdgeId(idx));
+        for (piece, other) in [(a, b), (b, a)] {
+            let Some(extent) = extents.get_mut(piece.as_usize()) else {
+                continue;
+            };
+            let rel = topology.expected_relative_pose(piece, other);
+            extent.0 = extent.0.max(rel.dx.as_mm_f32().abs());
+            extent.1 = extent.1.max(rel.dy.as_mm_f32().abs());
+        }
+    }
+    extents
+        .into_iter()
+        .map(|(dx, dy)| {
+            let or_unit = |value: f32| if value <= 0.0 { 1.0 } else { value };
+            (
+                LengthMm::try_new(or_unit(dx)).unwrap_or_default(),
+                LengthMm::try_new(or_unit(dy)).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
 /// Inclusive piece-center frame bounds in canonical pose units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameBounds {

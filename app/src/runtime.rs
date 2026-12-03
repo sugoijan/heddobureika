@@ -11,7 +11,8 @@ use crate::local_snapshot::{
     save_local_snapshot,
 };
 use heddobureika_core::{
-    ClientId, PlayableGameSnapshot, PlayableRoomUpdate, RoomControlUpdate, RoomPersistence,
+    ClientId, OwnershipReason, PlayableGameSnapshot, PlayableRoomUpdate, RoomControlUpdate,
+    RoomPersistence,
 };
 pub use heddobureika_core::{CoreAction, SyncAction};
 
@@ -82,6 +83,7 @@ pub enum SyncEvent {
     Ownership {
         anchor_id: u32,
         owner: Option<ClientId>,
+        reason: OwnershipReason,
     },
     DropNotReady,
     Error {
@@ -324,6 +326,12 @@ impl LocalSyncAdapter {
     }
 
     fn maybe_save(&mut self, snapshot: &AppSnapshot) {
+        // A drag only moves visual poses; the saved state does not change
+        // until it ends. Saving on every pointer move would rewrite identical
+        // bytes many times a second.
+        if !snapshot.dragging_members.is_empty() {
+            return;
+        }
         let fingerprint = snapshot_fingerprint(snapshot);
         if fingerprint.is_none() {
             return;

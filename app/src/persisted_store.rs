@@ -16,7 +16,7 @@ thread_local! {
 }
 
 pub(crate) async fn bootstrap() -> Result<(), String> {
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     let boot_record = load_boot_record(&db).await.unwrap_or_default();
     let settings = load_settings_blob(&db).await.unwrap_or_default();
     let snapshot = load_snapshot(&db).await;
@@ -90,7 +90,7 @@ pub(crate) fn set_snapshot(next: Option<PlayableGameSnapshot>) {
 }
 
 pub(crate) async fn flush_preferences() -> Result<(), String> {
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     let result = async {
         let boot = encode(&boot_record()).ok_or("Could not save boot preferences")?;
         let settings = encode(&settings_blob()).ok_or("Could not save renderer preferences")?;
@@ -102,12 +102,11 @@ pub(crate) async fn flush_preferences() -> Result<(), String> {
             .map_err(idb::js_err)
     }
     .await;
-    db.close();
     result
 }
 
 pub(crate) async fn load_private_image(hash: &str) -> Result<Option<PrivateImageEntry>, String> {
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     let bytes = idb::idb_get_bytes(&db, idb::IDB_STORE_PRIVATE_IMAGES, hash)
         .await
         .map_err(idb::js_err)?;
@@ -121,7 +120,7 @@ pub(crate) async fn save_private_image(hash: &str, entry: PrivateImageEntry) -> 
     let Some(bytes) = encode(&entry) else {
         return Ok(());
     };
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     idb::idb_put_bytes(&db, idb::IDB_STORE_PRIVATE_IMAGES, hash, &bytes)
         .await
         .map_err(idb::js_err)?;
@@ -131,7 +130,7 @@ pub(crate) async fn save_private_image(hash: &str, entry: PrivateImageEntry) -> 
 pub(crate) async fn load_private_image_refs(
     scope_key: &str,
 ) -> Result<Option<PrivateImageRefs>, String> {
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     let bytes = idb::idb_get_bytes(&db, idb::IDB_STORE_PRIVATE_IMAGE_REFS, scope_key)
         .await
         .map_err(idb::js_err)?;
@@ -148,7 +147,7 @@ pub(crate) async fn save_private_image_refs(
     let Some(bytes) = encode(&refs) else {
         return Ok(());
     };
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     idb::idb_put_bytes(&db, idb::IDB_STORE_PRIVATE_IMAGE_REFS, scope_key, &bytes)
         .await
         .map_err(idb::js_err)?;
@@ -195,7 +194,7 @@ async fn save_boot_record(record: BootRecord) -> Result<(), String> {
     let Some(bytes) = encode(&record) else {
         return Ok(());
     };
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     idb::idb_put_bytes(&db, idb::IDB_STORE_BOOT, BOOT_RECORD_KEY, &bytes)
         .await
         .map_err(idb::js_err)?;
@@ -206,7 +205,7 @@ async fn save_settings_blob(settings: SettingsBlob) -> Result<(), String> {
     let Some(bytes) = encode(&settings) else {
         return Ok(());
     };
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     idb::idb_put_bytes(&db, idb::IDB_STORE_SETTINGS, SETTINGS_KEY, &bytes)
         .await
         .map_err(idb::js_err)?;
@@ -214,7 +213,7 @@ async fn save_settings_blob(settings: SettingsBlob) -> Result<(), String> {
 }
 
 async fn save_snapshot(snapshot: Option<PlayableGameSnapshot>) -> Result<(), String> {
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     match snapshot {
         Some(snapshot) => {
             let Some(bytes) = encode(&snapshot) else {

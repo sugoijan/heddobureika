@@ -546,6 +546,27 @@ fn every_topology_gets_per_piece_bounds_geometry() {
     assert_eq!(live.snapshot.seq, batch.revision_after);
 }
 
+/// The authority restores its state from a snapshot, which does not carry the
+/// piece aspect ratio. It must derive the same value the clients use, or every
+/// rotated multi-piece group sits at a different position on the server.
+#[test]
+fn restored_authority_uses_the_client_piece_aspect_ratio() {
+    // 3x2 pieces of 200x100 px: pose units are twice as wide as tall.
+    let grid =
+        RoomLivePuzzle::from_snapshot(snapshot_for_topology(TopologySpec::grid(3, 2), 600, 200))
+            .expect("live puzzle");
+    assert_approx(grid.playable.piece_aspect_ratio(), 0.5);
+
+    // The triangular lattice is scaled uniformly, whatever the image shape.
+    let triangular = RoomLivePuzzle::from_snapshot(snapshot_for_topology(
+        TopologySpec::triangular_tessellation(3, 2),
+        600,
+        200,
+    ))
+    .expect("live puzzle");
+    assert_approx(triangular.playable.piece_aspect_ratio(), 1.0);
+}
+
 #[test]
 fn bridge_flip_honors_client_supplied_drop_pose() {
     // The click-pivot adjustment is computed client-side; the server must
@@ -597,6 +618,50 @@ fn group_in_bounds_accepts_centered_and_rejects_offscreen() {
         0.0
     ));
 }
+
+/// The client clamps single pieces and groups to the same bound, so a group
+/// resting against the workspace edge must stay movable on the authority.
+#[test]
+fn group_in_bounds_uses_one_inset_for_pieces_and_groups() {
+    let live =
+        RoomLivePuzzle::from_snapshot(snapshot_for_topology(TopologySpec::grid(3, 2), 600, 400))
+            .expect("live puzzle");
+    let geometry = live.geometry.as_ref().expect("geometry");
+    // Piece centre half a piece inside the left edge: the client's drag limit.
+    let edge_x_mm =
+        (geometry.view_min_x + geometry.piece_half_w[0] - geometry.origin_x) / geometry.pose_unit_x;
+    // Piece 3 sits directly below piece 0, so the pair shares that column.
+    for members in [&[0usize][..], &[0, 3][..]] {
+        assert!(
+            group_in_bounds(&live.snapshot, geometry, members, 0, (edge_x_mm, 0.5), 0.0),
+            "{members:?} at the edge"
+        );
+        // The rubber-band overshoot a drag may commit is accepted as well.
+        assert!(
+            group_in_bounds(
+                &live.snapshot,
+                geometry,
+                members,
+                0,
+                (edge_x_mm - 0.3, 0.5),
+                0.0
+            ),
+            "{members:?} in the rubber band"
+        );
+        assert!(
+            !group_in_bounds(
+                &live.snapshot,
+                geometry,
+                members,
+                0,
+                (edge_x_mm - 1.0, 0.5),
+                0.0
+            ),
+            "{members:?} outside"
+        );
+    }
+}
+
 fn set_playable_snapshot_seq(snapshot: &mut PlayableGameSnapshot, seq: u64) {
     snapshot.seq = seq;
     snapshot.state.revision = seq;
@@ -935,6 +1000,30 @@ fn disconnect_release_and_snapshot_replacement_clear_claims() {
             .apply(a, ClientMsg::Select { piece_id: 0 }, 300)
             .is_none()
     );
+}
+
+#[test]
+fn snapshot_replacement_releases_every_dropped_claim() {
+    let mut session = authority(false);
+    let saved = session.snapshot().unwrap().clone();
+    session
+        .apply(ClientId(1), ClientMsg::Select { piece_id: 1 }, 100)
+        .unwrap();
+    session
+        .apply(ClientId(2), ClientMsg::Select { piece_id: 0 }, 100)
+        .unwrap();
+    let base_seq = saved.seq;
+
+    let releases = session.replace_snapshot(saved);
+
+    assert_eq!(releases.len(), 2);
+    assert_ownership(&releases[0], 0, None, OwnershipReason::Released);
+    assert_ownership(&releases[1], 1, None, OwnershipReason::Released);
+    // Each release follows the replaced state, in order.
+    assert_eq!(event_seq(&releases[0]), base_seq + 1);
+    assert_eq!(event_seq(&releases[1]), base_seq + 2);
+    assert_eq!(session.snapshot().unwrap().seq, base_seq + 2);
+    assert_eq!(session.ownerships().count(), 0);
 }
 
 #[test]

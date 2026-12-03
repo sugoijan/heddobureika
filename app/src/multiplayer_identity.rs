@@ -57,7 +57,7 @@ pub(crate) async fn build_auth_protocol(
 
 pub(crate) async fn reset_identity() -> Result<(), String> {
     IDENTITY_CACHE.with(|cache| cache.borrow_mut().take());
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     idb::idb_delete_key(&db, idb::IDB_STORE_IDENTITY, IDB_KEY)
         .await
         .map_err(idb::js_err)?;
@@ -69,7 +69,7 @@ async fn load_or_create_identity() -> Result<ClientIdentity, String> {
         return Ok(identity);
     }
 
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     if let Ok(Some(record)) = load_identity_record(&db).await {
         if let Ok(identity) = import_identity(&record) {
             IDENTITY_CACHE.with(|cache| cache.borrow_mut().replace(identity.clone()));
@@ -94,7 +94,7 @@ async fn generate_identity() -> Result<ClientIdentity, String> {
         private_key: URL_SAFE_NO_PAD.encode(&private_key_bytes),
     };
 
-    let db = idb::open_db().await.map_err(idb::js_err)?;
+    let db = idb::open_scoped_db().await.map_err(idb::js_err)?;
     store_identity_record(&db, &record)
         .await
         .map_err(idb::js_err)?;

@@ -20,6 +20,11 @@ pub const ROTATION_SNAP_TOLERANCE_MAX_DEG: f32 = 12.0;
 
 pub const FLIP_CHANCE: f32 = 0.2;
 
+/// How far past the workspace bound a dragged group may overshoot, as a
+/// fraction of the smallest piece extent. The client lets a drag rubber-band
+/// this far and commits the pose there, so the authority must accept it too.
+pub const RUBBER_BAND_RATIO: f32 = 0.35;
+
 pub const WORKSPACE_PADDING_RATIO_MIN: f32 = 0.5;
 pub const WORKSPACE_PADDING_RATIO_MAX: f32 = 2.0;
 pub const WORKSPACE_PADDING_RATIO_DEFAULT: f32 = 0.8;

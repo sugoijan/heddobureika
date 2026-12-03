@@ -20,6 +20,33 @@ const ALL_STORES: &[&str] = &[
     IDB_STORE_PRIVATE_IMAGE_REFS,
 ];
 
+/// A connection for one piece of work, closed when dropped. An open
+/// connection is never released on its own, so opening one per save without
+/// closing it accumulates connections for the whole session (and would block
+/// a future schema upgrade from another tab). Closing is safe right after
+/// issuing requests: the browser lets pending transactions finish first.
+pub(crate) struct ScopedDb(IdbDatabase);
+
+impl std::ops::Deref for ScopedDb {
+    type Target = IdbDatabase;
+
+    fn deref(&self) -> &IdbDatabase {
+        &self.0
+    }
+}
+
+impl Drop for ScopedDb {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+pub(crate) async fn open_scoped_db() -> Result<ScopedDb, JsValue> {
+    open_db().await.map(ScopedDb)
+}
+
+/// Opens a connection the caller owns and must `close()`. Prefer
+/// [`open_scoped_db`] unless the connection is deliberately kept around.
 pub(crate) async fn open_db() -> Result<IdbDatabase, JsValue> {
     let factory = idb_factory()?;
     let request = factory.open_with_u32(IDB_NAME, IDB_VERSION)?;
@@ -156,10 +183,18 @@ fn idb_factory() -> Result<IdbFactory, JsValue> {
         .ok_or_else(|| JsValue::from_str("indexeddb unavailable"))
 }
 
+/// The request an IndexedDB event was fired at. Handlers read it from the
+/// event instead of capturing a clone: a handler that never fires would
+/// otherwise keep its own request (and that request's result) alive forever.
+fn event_request(event: &Event) -> Option<IdbRequest> {
+    event.target()?.dyn_into::<IdbRequest>().ok()
+}
+
 fn attach_upgrade_handler(request: &IdbOpenDbRequest) {
-    let request_for_cb = request.clone();
-    let on_upgrade = wasm_bindgen::closure::Closure::once(move |_event: Event| {
-        let Ok(result) = request_for_cb.result() else {
+    // `once_into_js` hands the closure to the JS garbage collector, so one
+    // that is never called (no upgrade needed) is reclaimed with its request.
+    let on_upgrade = wasm_bindgen::closure::Closure::once_into_js(move |event: Event| {
+        let Some(result) = event_request(&event).and_then(|request| request.result().ok()) else {
             return;
         };
         let Ok(db) = result.dyn_into::<IdbDatabase>() else {
@@ -167,8 +202,7 @@ fn attach_upgrade_handler(request: &IdbOpenDbRequest) {
         };
         reset_stores(&db);
     });
-    request.set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
-    on_upgrade.forget();
+    request.set_onupgradeneeded(Some(on_upgrade.unchecked_ref()));
 }
 
 fn reset_stores(db: &IdbDatabase) {
@@ -182,20 +216,21 @@ fn reset_stores(db: &IdbDatabase) {
 
 fn request_to_promise(request: IdbRequest) -> js_sys::Promise {
     js_sys::Promise::new(&mut |resolve, reject| {
-        let success_request = request.clone();
-        let on_success = wasm_bindgen::closure::Closure::once(move |_event: Event| {
-            let result = success_request.result().unwrap_or(JsValue::UNDEFINED);
+        // Only one of the two ever fires. See `attach_upgrade_handler` for
+        // why they are JS-owned and do not capture the request.
+        let on_success = wasm_bindgen::closure::Closure::once_into_js(move |event: Event| {
+            let result = event_request(&event)
+                .and_then(|request| request.result().ok())
+                .unwrap_or(JsValue::UNDEFINED);
             let _ = resolve.call1(&JsValue::NULL, &result);
         });
-        let on_error = wasm_bindgen::closure::Closure::once(move |_event: Event| {
+        let on_error = wasm_bindgen::closure::Closure::once_into_js(move |_event: Event| {
             let _ = reject.call1(
                 &JsValue::NULL,
                 &JsValue::from_str("indexeddb request failed"),
             );
         });
-        request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
-        request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-        on_success.forget();
-        on_error.forget();
+        request.set_onsuccess(Some(on_success.unchecked_ref()));
+        request.set_onerror(Some(on_error.unchecked_ref()));
     })
 }

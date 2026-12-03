@@ -40,7 +40,6 @@ use crate::traits::shaping::{PieceGeometryProvider, TopologyShaper};
 use crate::traits::topology::PuzzleTopology;
 use crate::units::LengthMm;
 
-const SQRT_3: f32 = 1.732_050_8;
 const SQRT_3_OVER_2: f32 = 0.866_025_4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -258,27 +257,7 @@ fn build_hex_atlas(
         let _kind = topology
             .piece_kind(piece)
             .ok_or(HexagonalShapeBuildError::InternalConstruction)?;
-        let (cx, cy) =
-            piece_centre_px(col, row_in_col, c, pose_unit_x, pose_unit_y, outer_gap_pose);
-        // delta_pose: by how many pose units the outer column's right
-        // half (col 0) or left half (col C-1) is shifted out from a
-        // regular hex shape. For uniform layout (`outer_gap_pose=1.5`)
-        // this is zero. For wider-edges layout we push the rim vertices
-        // outward by `outer_gap_pose - 1.5` pose units (= the same
-        // amount in pixels since `pose_unit_x = pose_unit_y` in that
-        // mode).
-        let delta_pose = (outer_gap_pose - 1.5).max(0.0);
-        let stretch_right_px = if col == 0 {
-            delta_pose * pose_unit_x
-        } else {
-            0.0
-        };
-        let stretch_left_px = if col + 1 == c {
-            delta_pose * pose_unit_x
-        } else {
-            0.0
-        };
-        let hex = full_hex_polygon(cx, cy, s_x, s_y, stretch_right_px, stretch_left_px);
+        let hex = full_hex_polygon(col, row_in_col, c, outer_gap_pose, s_x, s_y);
         let polygon = clip_to_rect(hex, frame_w, frame_h);
         let polygon = dedupe_consecutive(polygon);
         if polygon.len() < 3 {
@@ -573,30 +552,12 @@ fn polygon_edge_kinds(
     Ok(out)
 }
 
-fn piece_centre_px(
-    col: u32,
-    row_in_col: u32,
-    cols: u32,
-    pose_unit_x: f32,
-    pose_unit_y: f32,
-    outer_gap_pose: f32,
-) -> (f32, f32) {
-    // Canonical pose-unit position uses the piecewise column layout:
-    // col 0 at 0, col C-1 at `outer_gap_pose + (C-3)*1.5 + outer_gap_pose`,
-    // inner cols at `outer_gap_pose + (col-1)*1.5`. Multiply by the
-    // per-axis pose-unit to get pixels.
-    let x_pose = crate::hexagonal_topology::col_pose_x(col, cols, outer_gap_pose);
-    let y_pose = (row_in_col as f32 + (col % 2) as f32 * 0.5) * SQRT_3;
-    (x_pose * pose_unit_x, y_pose * pose_unit_y)
-}
-
-/// Snap a point to a 1/128 px grid. Adjacent hex pieces compute their
-/// shared vertices via different multiplication chains (`cy - half_y`
-/// vs `0 + half_y`); without this snap, float non-associativity makes
-/// the two values differ by a few thousandths of a pixel and the
-/// atlas ring-contiguity check fails. 1/128 px (~0.008) is well below
-/// visual perceptibility but tolerates the accumulated float drift on
-/// the largest grids (19x9 hits ~0.001 px diffs at the right frame).
+/// Snap a point to a 1/128 px grid (~0.008 px, well below visual
+/// perceptibility). This absorbs float drift in points that two pieces
+/// derive separately, such as where a shared edge is clipped by the frame.
+/// It cannot be relied on for lattice vertices: two values one ulp apart can
+/// still round to different grid points, which is why `full_hex_polygon`
+/// makes those bit-identical before they get here.
 fn snap_pt(p: Pt) -> Pt {
     const SCALE: f32 = 128.0;
     Pt {
@@ -606,74 +567,68 @@ fn snap_pt(p: Pt) -> Pt {
 }
 
 /// Returns the 6 flat-top hex vertices CW from the top-right vertex.
-/// `s_x`/`s_y` are the hex side length in pixels (x and y can differ
-/// slightly if aspect doesn't match perfectly, but we now always use
-/// `s_x = s_y = pose_unit`).
+/// `s_x`/`s_y` are the per-axis pose units in pixels (one hex side each).
 ///
-/// `stretch_right_px` / `stretch_left_px` shift the right or left
-/// half of the hex out from a regular shape by that many pixels, so
-/// col 0 / col C-1 pieces meet inner-column neighbours that sit at
-/// `outer_gap_pose > 1.5` away. For uniform layout both are zero and
-/// the hex is regular.
+/// A lattice vertex is shared by up to three pieces, and the atlas requires
+/// the copies to be bit-identical. Deriving each vertex from its piece's own
+/// centre runs it through a different float expression per piece, and the
+/// results can differ by one ulp — enough to land on either side of a
+/// `snap_pt` rounding boundary. So every vertex is computed from its integer
+/// lattice index through one shared expression instead:
+///
+/// - x: `(outer_gap_pose + m/2) * s_x`, with `m = 3*(col-1) + k` and `k` in
+///   `{-2, -1, +1, +2}` for the vertices one or half a side left/right of
+///   the centre. This also places the outer columns' inward halves, which
+///   sit `outer_gap_pose` (not 1.5) from their neighbours.
+/// - y: `j * s_y * √3/2`, with `j = 2*row + col%2 + {-1, 0, +1}`.
+///
+/// The outward halves of the first and last columns lie outside the frame
+/// and are clipped away; they keep a regular half-hex offset from the centre.
 fn full_hex_polygon(
-    cx: f32,
-    cy: f32,
+    col: u32,
+    row_in_col: u32,
+    cols: u32,
+    outer_gap_pose: f32,
     s_x: f32,
     s_y: f32,
-    stretch_right_px: f32,
-    stretch_left_px: f32,
 ) -> Vec<TaggedVertex> {
-    // For flat-top hex with side `s` in pose units, the vertices in
-    // pose-unit-x and pose-unit-y space are:
-    //   V0 top-right  : (cx + 0.5,    cy - √3/2)
-    //   V1 right      : (cx + 1.0,    cy        )
-    //   V2 bottom-right: (cx + 0.5,   cy + √3/2)
-    //   V3 bottom-left : (cx - 0.5,   cy + √3/2)
-    //   V4 left        : (cx - 1.0,   cy        )
-    //   V5 top-left    : (cx - 0.5,   cy - √3/2)
-    // Stored CW. We tag each vertex with the edge LEADING INTO it:
-    //   into V0 ← E5 = top side       (between V5 and V0, N neighbour)
-    //   into V1 ← E0 = NE side        (between V0 and V1)
-    //   into V2 ← E1 = SE side        (between V1 and V2)
-    //   into V3 ← E2 = bottom side    (between V2 and V3, S neighbour)
-    //   into V4 ← E3 = SW side
-    //   into V5 ← E4 = NW side
-    // Hex of side `s` has top/bottom vertices `(±s/2, ±s·√3/2)` and
-    // left/right vertices `(±s, 0)`. In our pose-unit system one
-    // pose-unit on each axis equals one hex side, so x offsets are
-    // `pose_unit_x * (0.5 or 1)` and y offsets are
-    // `pose_unit_y * (√3/2)`.
-    let half_x = s_x;
-    let quarter_x = s_x * 0.5;
+    // Vertices CW, each tagged with the edge LEADING INTO it:
+    //   V0 top-right    ← E5 top side (N neighbour)
+    //   V1 right        ← E0 NE side
+    //   V2 bottom-right ← E1 SE side
+    //   V3 bottom-left  ← E2 bottom side (S neighbour)
+    //   V4 left         ← E3 SW side
+    //   V5 top-left     ← E4 NW side
     let half_y = s_y * SQRT_3_OVER_2;
-    let dr = stretch_right_px;
-    let dl = stretch_left_px;
-    let snap = |x: f32, y: f32| snap_pt(Pt { x, y });
+    let centre_x = crate::hexagonal_topology::col_pose_x(col, cols, outer_gap_pose) * s_x;
+    let lattice_x = |k: i32| {
+        let m = 3 * (col as i32 - 1) + k;
+        (outer_gap_pose + m as f32 * 0.5) * s_x
+    };
+    // `k` is the signed offset from the centre in half sides.
+    let x = |k: i32| {
+        let outward = (col == 0 && k < 0) || (col + 1 == cols && k > 0);
+        if outward {
+            centre_x + k as f32 * 0.5 * s_x
+        } else {
+            lattice_x(k)
+        }
+    };
+    let y = |dj: i32| {
+        let j = 2 * row_in_col as i32 + (col % 2) as i32 + dj;
+        j as f32 * half_y
+    };
+    let vertex = |k: i32, dj: i32, edge: u8| TaggedVertex {
+        pt: snap_pt(Pt { x: x(k), y: y(dj) }),
+        in_tag: HexEdgeTag::Original(edge),
+    };
     vec![
-        TaggedVertex {
-            pt: snap(cx + quarter_x + dr, cy - half_y),
-            in_tag: HexEdgeTag::Original(5), // top side, N neighbour
-        },
-        TaggedVertex {
-            pt: snap(cx + half_x + dr, cy),
-            in_tag: HexEdgeTag::Original(0), // NE side
-        },
-        TaggedVertex {
-            pt: snap(cx + quarter_x + dr, cy + half_y),
-            in_tag: HexEdgeTag::Original(1), // SE side
-        },
-        TaggedVertex {
-            pt: snap(cx - quarter_x - dl, cy + half_y),
-            in_tag: HexEdgeTag::Original(2), // bottom side, S neighbour
-        },
-        TaggedVertex {
-            pt: snap(cx - half_x - dl, cy),
-            in_tag: HexEdgeTag::Original(3), // SW side
-        },
-        TaggedVertex {
-            pt: snap(cx - quarter_x - dl, cy - half_y),
-            in_tag: HexEdgeTag::Original(4), // NW side
-        },
+        vertex(1, -1, 5),  // top side, N neighbour
+        vertex(2, 0, 0),   // NE side
+        vertex(1, 1, 1),   // SE side
+        vertex(-1, 1, 2),  // bottom side, S neighbour
+        vertex(-2, 0, 3),  // SW side
+        vertex(-1, -1, 4), // NW side
     ]
 }
 

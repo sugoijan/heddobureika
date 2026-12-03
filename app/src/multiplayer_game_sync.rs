@@ -379,7 +379,7 @@ impl MultiplayerGameSync {
                     if let RoomControlUpdate::Ownership {
                         group_anchor,
                         owner,
-                        ..
+                        reason,
                     } = &update
                     {
                         let should_apply = {
@@ -415,6 +415,7 @@ impl MultiplayerGameSync {
                         (on_event)(SyncEvent::Ownership {
                             anchor_id: *group_anchor,
                             owner: *owner,
+                            reason: *reason,
                         });
                         // Ownership can precede a snap at the very same revision.
                         // Update its map immediately, but defer the revision bump.

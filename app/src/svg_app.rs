@@ -536,10 +536,15 @@ impl SvgView {
             .update_preview_click_movement(Some(pointer_id), local_x, local_y);
         let preview_clicked = self.shell.consume_preview_click(Some(pointer_id));
         let mut preview_dragged = false;
-        if let Some(PreviewDragState::Pinch {
-            touch_a, touch_b, ..
-        }) = *self.shell.preview_drag.borrow()
-        {
+        // Copy the ids out first: `end_preview_drag` borrows `preview_drag`
+        // mutably, which would panic while this read borrow is still alive.
+        let pinch_ids = match self.shell.preview_drag.borrow().as_ref() {
+            Some(PreviewDragState::Pinch {
+                touch_a, touch_b, ..
+            }) => Some((*touch_a, *touch_b)),
+            _ => None,
+        };
+        if let Some((touch_a, touch_b)) = pinch_ids {
             if pointer_id == touch_a || pointer_id == touch_b {
                 preview_dragged = self.shell.end_preview_drag(None);
             }
@@ -632,6 +637,7 @@ impl SvgView {
             let touch_points = { self.pointer_policy.borrow().active_touch_points() };
             if touch_points.len() >= 2 {
                 if !snapshot.dragging_members.is_empty() {
+                    self.shell.core.suppress_drag_click();
                     self.shell.dispatch_action(CoreAction::DragEnd {
                         pointer_id: snapshot.drag_pointer_id,
                     });
@@ -1002,6 +1008,7 @@ impl SvgView {
         let snapshot = self.shell.core.snapshot();
         self.update_svg_class(&snapshot);
         self.shell.core.settle_view();
+        self.shell.core.suppress_drag_click();
         self.shell.dispatch_action(CoreAction::DragEnd {
             pointer_id: snapshot.drag_pointer_id,
         });

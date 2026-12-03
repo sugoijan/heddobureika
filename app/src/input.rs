@@ -45,7 +45,10 @@ impl PointerPolicy {
 
     pub(crate) fn accept_kind(&mut self, kind: PointerKind, now_ms: f32) -> bool {
         if let Some(last) = self.last_kind {
-            if last != kind && (now_ms - self.last_ts) < INPUT_KIND_COOLDOWN_MS {
+            // The clock wraps (see `web::now_ms`), so a negative gap means the
+            // cooldown is long over, not that it has just started.
+            let elapsed = now_ms - self.last_ts;
+            if last != kind && (0.0..INPUT_KIND_COOLDOWN_MS).contains(&elapsed) {
                 return false;
             }
         }
@@ -205,6 +208,11 @@ impl ClickGesture {
             return true;
         }
         elapsed <= CLICK_MAX_DURATION_MS
+    }
+
+    /// Rules the gesture out as a click, however short it was.
+    pub(crate) fn disarm(&mut self) {
+        self.active = false;
     }
 
     /// Press timestamp (same clock as the `now_ms` passed to [`arm`]).
@@ -843,5 +851,35 @@ mod shake_tests {
             (-40.0, -40.0),
         ];
         assert!(run_path(&path), "a diagonal shake should fire");
+    }
+}
+
+#[cfg(test)]
+mod pointer_policy_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_kind_cooldown_survives_the_clock_wrap() {
+        let mut policy = PointerPolicy::new();
+        assert!(policy.accept_kind(PointerKind::Touch, 900_000.0));
+        // A different kind right after is still inside the cooldown.
+        assert!(!policy.accept_kind(PointerKind::Mouse, 900_500.0));
+        // Minutes later the wrapped clock reads lower than the last sample;
+        // the other kind must be accepted, not locked out until it catches up.
+        assert!(policy.accept_kind(PointerKind::Mouse, 20_000.0));
+    }
+}
+
+#[cfg(test)]
+mod click_gesture_tests {
+    use super::*;
+
+    #[test]
+    fn disarmed_gesture_is_never_a_click() {
+        let mut gesture = ClickGesture::new_default();
+        gesture.arm(10.0, 10.0, 1_000.0);
+        assert!(gesture.is_click(1_050.0), "a quick tap is a click");
+        gesture.disarm();
+        assert!(!gesture.is_click(1_050.0));
     }
 }

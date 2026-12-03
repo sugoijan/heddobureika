@@ -241,11 +241,15 @@ impl AdminSocket {
             }
         });
         let connected_on_fail = self.connected.clone();
+        let pending_on_fail = self.pending.clone();
         let upload_pending_on_fail = self.upload_pending.clone();
         let upload_status_hook_on_fail = self.upload_status_hook.clone();
         let event_hook_on_fail = event_hook.clone();
         let on_fail = Rc::new(move |_reason: FailReason| {
             connected_on_fail.set(false);
+            // The failure is reported to the user, so drop whatever was queued
+            // instead of replaying it on a later, unrelated connection.
+            pending_on_fail.borrow_mut().clear();
             status_on_fail.set(AdminStatus::Failed);
             if let Some(hook) = status_hook.as_ref() {
                 hook(AdminStatus::Failed);
@@ -897,10 +901,19 @@ fn app(props: &AppProps) -> Html {
         });
     let puzzle_art_blank = use_state(|| initial_blank_slug);
     let puzzle_art_blank_value = *puzzle_art_blank;
-    let puzzle_art = PUZZLE_ARTS
-        .get(puzzle_art_index_value)
+    // The entry every puzzle-change request is built from. A blank test
+    // puzzle is tracked by slug, not catalog index, so resolve it first:
+    // otherwise changing its piece count or topology would swap the blank
+    // image for whichever catalog art the index still points at.
+    let puzzle_art = puzzle_art_blank_value
+        .and_then(blank_puzzle_by_slug)
         .copied()
-        .unwrap_or(PUZZLE_ARTS[0]);
+        .unwrap_or_else(|| {
+            PUZZLE_ARTS
+                .get(puzzle_art_index_value)
+                .copied()
+                .unwrap_or(PUZZLE_ARTS[0])
+        });
     let puzzle_art_options: Html = PUZZLE_ARTS
         .iter()
         .enumerate()
@@ -963,6 +976,10 @@ fn app(props: &AppProps) -> Html {
     let admin_token_input_value = (*admin_token_input).clone();
     let admin_token_active = use_state(|| load_admin_token().unwrap_or_default());
     let admin_token_active_value = (*admin_token_active).clone();
+    // Bumped on every "Apply", so applying an unchanged token still re-runs
+    // the connection effect: that is the only way to retry a dropped socket.
+    let admin_apply_attempt = use_state(|| 0u32);
+    let admin_apply_attempt_value = *admin_apply_attempt;
     let admin_status = use_state(|| AdminStatus::Idle);
     let admin_status_value = *admin_status;
     let admin_seed = use_state(String::new);
@@ -1514,8 +1531,9 @@ fn app(props: &AppProps) -> Html {
                 admin_room_id.clone(),
                 multiplayer_active,
                 online_setup_value,
+                admin_apply_attempt_value,
             ),
-            move |(token, room_id, active, setup_active)| {
+            move |(token, room_id, active, setup_active, _apply_attempt)| {
                 let cleanup = || ();
                 if !*active {
                     if !*setup_active {
@@ -2719,6 +2737,7 @@ fn app(props: &AppProps) -> Html {
         let admin_token_active = admin_token_active.clone();
         let admin_status = admin_status.clone();
         let admin_socket = admin_socket.clone();
+        let admin_apply_attempt = admin_apply_attempt.clone();
         Callback::from(move |_: MouseEvent| {
             let value = (*admin_token_input).clone();
             let trimmed = value.trim().to_string();
@@ -2726,6 +2745,7 @@ fn app(props: &AppProps) -> Html {
             admin_token_active.set(trimmed);
             admin_socket.borrow_mut().reset();
             admin_status.set(AdminStatus::Idle);
+            admin_apply_attempt.set(admin_apply_attempt.wrapping_add(1));
         })
     };
     let on_room_id_draft_input = {

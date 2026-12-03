@@ -1631,6 +1631,15 @@ impl<T: PuzzleTopology> PlayableState<T> {
         let flipped = self.flip_of(group) == Some(FlipState::Flipped);
         let flip_sign: f32 = if flipped { -1.0 } else { 1.0 };
         let aspect = self.piece_aspect_ratio;
+        // Pose units are not square when `aspect != 1`, so an edge direction
+        // is converted to pixel-isotropic space before its angle is read.
+        let isotropic_dy = |dy: f32| {
+            if aspect.is_finite() && aspect > 0.0 {
+                dy * aspect
+            } else {
+                dy
+            }
+        };
         let (extent_x, extent_y) = self.logical.topology.snap_frame_extent_in_pose_units();
         let rot_tol = self.rules.rotation_snap_tolerance.as_degrees_f32().abs();
 
@@ -1678,7 +1687,7 @@ impl<T: PuzzleTopology> PlayableState<T> {
                 if dx.hypot(dy) < 1.0e-6 {
                     continue;
                 }
-                let angle = dy.atan2(dx).to_degrees();
+                let angle = isotropic_dy(dy).atan2(dx).to_degrees();
                 let delta = rotation_correction_to_axis(angle);
                 if delta.abs() > rot_tol {
                     continue;
@@ -1715,7 +1724,7 @@ impl<T: PuzzleTopology> PlayableState<T> {
                     }
                     let mid_x = group_pose.x_mm() + (w1.0 + w2.0) * 0.5;
                     let mid_y = group_pose.y_mm() + (w1.1 + w2.1) * 0.5;
-                    let horizontal = dx.abs() >= dy.abs();
+                    let horizontal = dx.abs() >= isotropic_dy(dy).abs();
                     if horizontal {
                         let target_y = if (mid_y).abs() <= (mid_y - extent_y).abs() {
                             0.0
@@ -1885,7 +1894,11 @@ impl<T: PuzzleTopology> PlayableState<T> {
             .members_of(group_a)
             .chain(self.logical.members_of(group_b))
             .min()?;
-        self.piece_world_pose(anchor)
+        // Express the merged anchor in the kept group's frame, even when it
+        // belongs to the other group: reading its own world pose would make
+        // the kept group adopt the other group's rotation whenever that one
+        // happens to hold the lowest piece.
+        self.piece_world_pose_with_group_pose(keep, self.pose_of(keep)?, anchor)
     }
 
     fn edge_is_aligned_for_join(

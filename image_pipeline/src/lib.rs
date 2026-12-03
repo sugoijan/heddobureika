@@ -467,10 +467,28 @@ fn dither_offset_4x4(x: u32, y: u32) -> f32 {
     (BAYER_4X4[idx] as f32 + 0.5) / 16.0 - 0.5
 }
 
+/// Quantises a level in `0.0..=255.0` with an ordered-dither `offset`.
+fn dithered_level_to_u8(level: f32, offset: f32) -> u8 {
+    // `offset` is centred on zero, so keep the rounding bias; without it exact
+    // levels (e.g. pure white) would drop a step wherever the offset is negative.
+    (level + 0.5 + offset).floor().clamp(0.0, 255.0) as u8
+}
+
 fn linear_to_u8_srgb_dithered(linear: f32, offset: f32) -> u8 {
     let value = linear_to_srgb(linear).clamp(0.0, 1.0);
-    let quant = (value * 255.0 + offset).floor().clamp(0.0, 255.0);
-    quant as u8
+    dithered_level_to_u8(value * 255.0, offset)
+}
+
+/// Narrows already-encoded 16-bit sRGB samples to 8 bits. Samples that came
+/// from an 8-bit source sit exactly on a level, so dithering leaves them as is.
+fn encode_srgb16_rgb8(rgb: &[u16], index: usize, width: u32, dither: bool) -> [u8; 3] {
+    if dither {
+        let offset = dither_offset_4x4((index as u32) % width, (index as u32) / width);
+        let narrow = |value: u16| dithered_level_to_u8(f32::from(value) / 257.0, offset);
+        [narrow(rgb[0]), narrow(rgb[1]), narrow(rgb[2])]
+    } else {
+        [u16_to_u8(rgb[0]), u16_to_u8(rgb[1]), u16_to_u8(rgb[2])]
+    }
 }
 
 /// Converted RGB samples, kept at the precision needed by each source profile.
@@ -551,7 +569,13 @@ pub fn map_rgba16_to_srgb_rgb8(
             }
             out
         }
-        SrgbSamples::Encoded(rgb) => rgb.into_iter().map(u16_to_u8).collect(),
+        SrgbSamples::Encoded(rgb) => {
+            let mut out = Vec::with_capacity(rgb.len());
+            for (idx, chunk) in rgb.chunks_exact(3).enumerate() {
+                out.extend_from_slice(&encode_srgb16_rgb8(chunk, idx, width, dither));
+            }
+            out
+        }
     };
     image::RgbImage::from_raw(width, height, rgb).ok_or(PipelineError::Dimensions)
 }
@@ -572,13 +596,10 @@ pub fn map_rgba16_to_srgb_rgba8(
             }
         }
         SrgbSamples::Encoded(rgb) => {
-            for (rgb, src) in rgb.chunks_exact(3).zip(rgba.as_raw().chunks_exact(4)) {
-                out.extend_from_slice(&[
-                    u16_to_u8(rgb[0]),
-                    u16_to_u8(rgb[1]),
-                    u16_to_u8(rgb[2]),
-                    u16_to_u8(src[3]),
-                ]);
+            let pixels = rgb.chunks_exact(3).zip(rgba.as_raw().chunks_exact(4));
+            for (idx, (rgb, src)) in pixels.enumerate() {
+                out.extend_from_slice(&encode_srgb16_rgb8(rgb, idx, width, dither));
+                out.push(u16_to_u8(src[3]));
             }
         }
     }
@@ -767,9 +788,13 @@ fn build_src_profile_from_metadata(
 }
 
 fn build_src_profile(metadata: &ImageMetadata) -> Result<SourceProfileInfo, PipelineError> {
-    if let Some(icc) = metadata.icc_profile.as_ref() {
-        let profile = ColorProfile::new_from_slice(icc)
-            .map_err(|err| PipelineError::Profile(err.to_string()))?;
+    // A profile that does not parse is ignored, as browsers do, rather than
+    // failing an image that is otherwise fine.
+    if let Some(profile) = metadata
+        .icc_profile
+        .as_ref()
+        .and_then(|icc| ColorProfile::new_from_slice(icc).ok())
+    {
         return Ok(source_profile_info_from_profile(profile, true));
     }
 
@@ -1010,6 +1035,45 @@ mod tests {
             let rgb = map_rgba16_to_srgb_rgb8(&rgba, &metadata, false).expect("map");
             assert_eq!(rgb.dimensions(), rgba.dimensions());
         }
+    }
+
+    #[test]
+    fn dither_keeps_exact_levels() {
+        for y in 0..4 {
+            for x in 0..4 {
+                let offset = dither_offset_4x4(x, y);
+                assert_eq!(linear_to_u8_srgb_dithered(0.0, offset), 0);
+                assert_eq!(linear_to_u8_srgb_dithered(1.0, offset), 255);
+            }
+        }
+    }
+
+    #[test]
+    fn dither_applies_to_sdr_sources_and_keeps_8_bit_levels() {
+        // A 16-bit level just past halfway between two 8-bit ones: plain
+        // rounding picks one level everywhere, dithering mixes the two.
+        let between = [100 * 257 + 129; 3];
+        let levels: std::collections::BTreeSet<u8> = (0..16)
+            .map(|index| encode_srgb16_rgb8(&between, index, 4, true)[0])
+            .collect();
+        assert_eq!(levels.into_iter().collect::<Vec<_>>(), vec![100, 101]);
+        assert_eq!(encode_srgb16_rgb8(&between, 0, 4, false), [101; 3]);
+
+        // Samples widened from 8 bits come back unchanged.
+        for value in [0u16, 1, 100, 254, 255] {
+            for index in 0..16 {
+                let exact = [value * 257; 3];
+                assert_eq!(encode_srgb16_rgb8(&exact, index, 4, true), [value as u8; 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn unparseable_icc_profile_falls_back_to_metadata() {
+        let mut metadata = read_image_metadata(SRGB_PNG).expect("metadata");
+        metadata.icc_profile = Some(b"not an icc profile".to_vec());
+        let profile = build_src_profile(&metadata).expect("fallback profile");
+        assert!(!profile.from_icc);
     }
 
     #[test]

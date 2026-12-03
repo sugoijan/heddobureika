@@ -335,7 +335,10 @@ impl<T: PuzzleTopology> LogicalState<T> {
         }
 
         self.edge_active[edge_idx] = false;
-        self.rebuild_groups_from_active_edges();
+        let (a, _) = self.topology.edge_endpoints(edge);
+        if let Some(group) = self.group_of(a) {
+            self.rebuild_group_from_active_edges(group);
+        }
         true
     }
 
@@ -346,6 +349,7 @@ impl<T: PuzzleTopology> LogicalState<T> {
             return false;
         }
 
+        let group = self.pieces[piece.as_usize()].group;
         let mut changed = false;
         for edge_idx in 0..self.edge_active.len() {
             if !self.edge_active[edge_idx] {
@@ -360,7 +364,7 @@ impl<T: PuzzleTopology> LogicalState<T> {
         }
 
         if changed {
-            self.rebuild_groups_from_active_edges();
+            self.rebuild_group_from_active_edges(group);
         }
         changed
     }
@@ -444,19 +448,22 @@ impl<T: PuzzleTopology> LogicalState<T> {
         }
     }
 
-    fn rebuild_groups_from_active_edges(&mut self) {
+    /// Splits `group` into the components its remaining active edges still
+    /// connect, each named after its lowest piece. Every other group keeps its
+    /// id: callers key poses, flips and z-order by group id, and a merged
+    /// group's id is not necessarily its lowest piece.
+    fn rebuild_group_from_active_edges(&mut self, group: GroupId) {
         let piece_count = self.pieces.len();
-        for (idx, piece) in self.pieces.iter_mut().enumerate() {
-            piece.group = GroupId(idx as u32);
-        }
-        for slot in &mut self.groups {
+        if let Some(slot) = self.groups.get_mut(group.as_usize()) {
             slot.alive = false;
             slot.size = 0;
         }
 
+        // Pieces outside `group` start out marked, so the walk skips them.
         self.scratch_queue.clear();
         self.scratch_marks.clear();
-        self.scratch_marks.resize(piece_count, false);
+        self.scratch_marks
+            .extend(self.pieces.iter().map(|piece| piece.group != group));
 
         let mut adjacency = vec![Vec::<PieceId>::new(); piece_count];
         for edge_idx in 0..self.edge_active.len() {

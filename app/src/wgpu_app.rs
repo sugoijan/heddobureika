@@ -174,6 +174,9 @@ struct WgpuView {
     render_timer: RefCell<Option<Timeout>>,
     idle_fps_timer: RefCell<Option<Timeout>>,
     last_render_ms: Cell<f32>,
+    /// Set while a frame is being built, so a render requested from inside it
+    /// is deferred to a timer instead of re-entering.
+    rendering: Cell<bool>,
     idle_fps_rendered: Cell<bool>,
     force_fps_fallback: Cell<bool>,
     subscription: RefCell<Option<crate::app_core::AppSubscription>>,
@@ -251,6 +254,7 @@ impl WgpuView {
             render_timer: RefCell::new(None),
             idle_fps_timer: RefCell::new(None),
             last_render_ms: Cell::new(0.0),
+            rendering: Cell::new(false),
             idle_fps_rendered: Cell::new(false),
             force_fps_fallback: Cell::new(false),
             subscription: RefCell::new(None),
@@ -381,6 +385,7 @@ impl WgpuView {
                 self.touch_drag_gate.borrow_mut().take();
                 event.prevent_default();
                 if !snapshot.dragging_members.is_empty() {
+                    self.shell.core.suppress_drag_click();
                     self.shell.dispatch_action(CoreAction::DragEnd {
                         pointer_id: snapshot.drag_pointer_id,
                     });
@@ -904,6 +909,7 @@ impl WgpuView {
         let snapshot = self.shell.core.snapshot();
         self.update_canvas_class(&snapshot);
         self.shell.core.settle_view();
+        self.shell.core.suppress_drag_click();
         self.shell.dispatch_action(CoreAction::DragEnd {
             pointer_id: snapshot.drag_pointer_id,
         });
@@ -1833,7 +1839,10 @@ impl WgpuView {
             self.last_render_ms.set(now);
             elapsed = min_interval;
         }
-        if elapsed >= min_interval {
+        // Never render synchronously from inside a render: the frame in
+        // progress still holds borrows (e.g. the UI measure state) that a
+        // nested one would take again.
+        if elapsed >= min_interval && !self.rendering.get() {
             self.render_timer.borrow_mut().take();
             self.perform_render(true);
             return;
@@ -1856,6 +1865,7 @@ impl WgpuView {
         if crate::crash::take_panic_in_render() {
             panic!("injected test panic (render)");
         }
+        self.rendering.set(true);
         let mut snapshot = self
             .pending_snapshot
             .borrow_mut()
@@ -1886,6 +1896,7 @@ impl WgpuView {
         if animating_preview {
             self.request_render();
         }
+        self.rendering.set(false);
     }
 
     fn schedule_idle_fps_reset(self: &Rc<Self>, show_fps: bool) {
@@ -2238,7 +2249,7 @@ impl WgpuView {
         let view = Rc::clone(self);
         boot::set_phase("Initializing", "Preparing GPU renderer.");
         spawn_local(async move {
-            let mut refresh_debug = false;
+            let mut created = false;
             match WgpuRenderer::new(
                 canvas,
                 image,
@@ -2275,13 +2286,13 @@ impl WgpuView {
                     }
                     let backend_label = renderer.backend_label().to_string();
                     *view.backend_label.borrow_mut() = Some(backend_label);
-                    refresh_debug = view.shell.core.snapshot().app_settings.show_debug;
+                    let show_debug = view.shell.core.snapshot().app_settings.show_debug;
                     renderer.set_emboss_enabled(true);
                     renderer.set_font_bytes(UI_FONT_BYTES.to_vec());
                     renderer.set_ui_font_bytes(UI_FONT_BYTES.to_vec());
                     renderer.set_edge_aa(edge_aa);
                     renderer.set_show_fps(show_fps);
-                    renderer.set_show_debug(refresh_debug);
+                    renderer.set_show_debug(show_debug);
                     renderer.set_solved(solved);
                     if let Some(instances) = view.pending_instances.borrow_mut().take() {
                         renderer.update_instances(instances);
@@ -2295,6 +2306,7 @@ impl WgpuView {
                     renderer.render();
                     boot::ready();
                     *view.renderer.borrow_mut() = Some(renderer);
+                    created = true;
                 }
                 Err(err) => {
                     let err_text = err.as_string();
@@ -2318,7 +2330,10 @@ impl WgpuView {
                 }
             }
             view.creating.set(false);
-            if refresh_debug {
+            // That first frame only had the queued instances and UI. Render
+            // again now that the renderer exists, so view, workspace and
+            // shadow state reach it without waiting for the next input.
+            if created {
                 view.request_render();
             }
         });

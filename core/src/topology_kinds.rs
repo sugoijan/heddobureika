@@ -582,6 +582,41 @@ mod tests {
         );
     }
 
+    /// Every layout the picker can produce must also be renderable: the app
+    /// silently drops a puzzle whose render geometry fails to build.
+    #[test]
+    fn every_resolved_layout_builds_render_geometry() {
+        let sizes = [
+            (1024u32, 1024u32),
+            (1280, 686),
+            (1200, 840),
+            (1097, 1280),
+            (1280, 720),
+            (1200, 750),
+            (960, 1280),
+        ];
+        let mut failures = Vec::new();
+        for kind in available_topologies() {
+            for (w, h) in sizes {
+                for target in crate::TARGET_PIECE_COUNTS {
+                    // Large Voronoi layouts take seconds each to build; the
+                    // lattice kinds are the ones whose vertices must line up.
+                    if kind.tag == "voronoi" && target > 500 {
+                        continue;
+                    }
+                    let Some(choice) = (kind.resolve_target)(target, w, h, 7) else {
+                        continue;
+                    };
+                    let topology = build_topology_from_spec(&choice.spec).expect("buildable spec");
+                    if topology.build_render_geometry(w, h, 7, &()).is_none() {
+                        failures.push(format!("{} {w}x{h} target {target}", kind.tag));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "no render geometry for: {failures:#?}");
+    }
+
     #[test]
     fn hexagonal_resolve_target_returns_odd_cols() {
         for (w, h, target) in [

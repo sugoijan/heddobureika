@@ -5,7 +5,7 @@
 //! network, authentication, storage, or wall-clock dependency.
 
 use heddobureika_core::game::{
-    compute_workspace_layout, rotate_vec, safety_corrections_after_detach,
+    RUBBER_BAND_RATIO, compute_workspace_layout, rotate_vec, safety_corrections_after_detach,
 };
 use heddobureika_core::{
     ActionId, ClientId, ClientMsg, GameBridgeError, MergePolicy, OwnershipReason,
@@ -62,6 +62,34 @@ impl SessionAuthority {
         self.owners_by_anchor.clear();
         self.owner_by_client.clear();
         self.live.is_some()
+    }
+
+    /// Replace the puzzle like [`Self::set_snapshot`], returning a release
+    /// event for every claim the swap dropped. Clients keep their ownership
+    /// map across a `State`, so without these a piece held at that moment
+    /// would stay locked for everyone else. Send them after the new state.
+    pub fn replace_snapshot(&mut self, snapshot: PlayableGameSnapshot) -> Vec<ServerMsg> {
+        let mut dropped: Vec<u32> = self.owners_by_anchor.keys().copied().collect();
+        dropped.sort_unstable();
+        if !self.set_snapshot(snapshot) {
+            return Vec::new();
+        }
+        dropped
+            .into_iter()
+            .map(|group_anchor| {
+                let seq = self.bump_seq();
+                control_update_msg(
+                    seq,
+                    RoomControlUpdate::Ownership {
+                        group_anchor,
+                        owner: None,
+                        reason: OwnershipReason::Released,
+                    },
+                    None,
+                    None,
+                )
+            })
+            .collect()
     }
 
     pub fn clear(&mut self) {
@@ -772,13 +800,19 @@ struct RoomLivePuzzle {
 
 impl RoomLivePuzzle {
     fn from_snapshot(snapshot: PlayableGameSnapshot) -> Option<Self> {
-        let playable = snapshot.restore_playable_from_spec().ok()?;
+        let mut playable = snapshot.restore_playable_from_spec().ok()?;
         let geometry = RoomGeometry::from_topology(
             &playable.logical.topology,
             snapshot.puzzle.image_width,
             snapshot.puzzle.image_height,
             snapshot.rules.workspace_padding_ratio,
         );
+        // A snapshot does not carry the aspect and `restore` leaves it at 1.
+        // Rotated groups, snapping and fitting depth all depend on it, so the
+        // authority must use the same non-square pose units as the clients.
+        if let Some(geometry) = geometry.as_ref() {
+            playable.set_piece_aspect_ratio(geometry.pose_unit_y / geometry.pose_unit_x);
+        }
         Some(Self {
             snapshot,
             playable,
@@ -1205,9 +1239,11 @@ fn playable_group_order_anchors(snapshot: &PlayableGameSnapshot) -> Vec<u32> {
 ///
 /// Projects every member piece to its pixel center for the proposed anchor
 /// pose, then accepts the placement when at least one piece center stays
-/// inside the workspace (inset by that piece's own half extent — and a full
-/// extent for multi-piece groups, matching the original grid heuristic). The
-/// rejection condition is "the whole group would leave the workspace".
+/// inside the workspace, inset by that piece's own half extent less the
+/// rubber-band overshoot. This mirrors the client's drag clamp, which uses one
+/// bound for single pieces and groups alike; a stricter check here would
+/// reject poses an honest client commits. The rejection condition is "the
+/// whole group would leave the workspace".
 ///
 /// Works for any topology: `pose_unit_*` scale pose-mm to pixels (equal to a
 /// grid cell's pixel size for grids, so grid behaviour is preserved) and
@@ -1237,7 +1273,6 @@ fn group_in_bounds(
         .get(group)
         .copied()
         .unwrap_or(false);
-    let multi = members.len() > 1;
     let anchor_px = (
         geometry.origin_x + anchor_center_mm.0 * geometry.pose_unit_x,
         geometry.origin_y + anchor_center_mm.1 * geometry.pose_unit_y,
@@ -1266,8 +1301,9 @@ fn group_in_bounds(
             .get(id)
             .copied()
             .unwrap_or(geometry.pose_unit_y * 0.5);
-        let inset_w = if multi { half_w * 3.0 } else { half_w };
-        let inset_h = if multi { half_h * 3.0 } else { half_h };
+        let slack = half_w.min(half_h) * 2.0 * RUBBER_BAND_RATIO;
+        let inset_w = half_w - slack;
+        let inset_h = half_h - slack;
         let (mut min_x, mut max_x) = (geometry.view_min_x + inset_w, geometry.view_max_x - inset_w);
         if max_x < min_x {
             let mid = (geometry.view_min_x + geometry.view_max_x) * 0.5;

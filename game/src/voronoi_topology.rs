@@ -207,12 +207,13 @@ fn write_payload(piece_count: u32, seed: u32, aspect_ratio: f32) -> Vec<u8> {
     bytes
 }
 
+/// No real image comes near these limits. Far beyond them the layout extent
+/// along one axis shrinks below the clamping margins and construction panics,
+/// which a crafted spec could otherwise trigger.
+const ASPECT_RATIO_RANGE: std::ops::RangeInclusive<f32> = 1.0e-4..=1.0e4;
+
 fn sanitize_aspect_ratio(value: f32) -> Option<f32> {
-    if value.is_finite() && value > 0.0 {
-        Some(value)
-    } else {
-        None
-    }
+    ASPECT_RATIO_RANGE.contains(&value).then_some(value)
 }
 
 impl PuzzleTopology for VoronoiTopology {
@@ -1017,6 +1018,28 @@ fn derive_cell_edges(
         for idx in 0..pair_count {
             let a = a_candidates[idx];
             let b = b_candidates[idx];
+            // Which cell lies across an edge is only estimated, and the
+            // candidates are matched by their order along the boundary, so a
+            // pair can turn out to be two different segments. Bind them only
+            // when they really are one seam; anything else stays unbound for
+            // `pair_unmatched_internal_edges`, which pairs by geometry.
+            let segment = |candidate: Candidate| {
+                let edge = edge_lists
+                    .get(candidate.piece.as_usize())?
+                    .get(candidate.edge_index)?;
+                Some(UnmatchedEdge {
+                    piece: candidate.piece,
+                    edge_index: candidate.edge_index,
+                    start: edge.start,
+                    end: edge.end,
+                })
+            };
+            let (Some(a_segment), Some(b_segment)) = (segment(a), segment(b)) else {
+                continue;
+            };
+            if !segments_coincide(a_segment, b_segment) {
+                continue;
+            }
             let edge = EdgeId(topology_edges.len() as u32);
             topology_edges.push((a.piece, b.piece));
             if let Some(cell_edges) = edge_lists.get_mut(a.piece.as_usize()) {
@@ -1096,14 +1119,10 @@ fn pair_unmatched_internal_edges(
         let Some(other_idx) = best else {
             continue;
         };
-        let tolerance = current_edge_len(current)
-            .max(current_edge_len(unmatched[other_idx]))
-            .max(1.0)
-            * 0.08;
-        if best_score.sqrt() > tolerance {
+        let other = unmatched[other_idx];
+        if !segments_coincide(current, other) {
             continue;
         }
-        let other = unmatched[other_idx];
         let edge = EdgeId(topology_edges.len() as u32);
         topology_edges.push((current.piece, other.piece));
         if let Some(piece_edges) = edge_lists.get_mut(current.piece.as_usize()) {
@@ -1133,6 +1152,13 @@ fn segment_match_score(a: UnmatchedEdge, b: UnmatchedEdge) -> f32 {
     let forward = distance_sq(a.start, b.start) + distance_sq(a.end, b.end);
     let reversed = distance_sq(a.start, b.end) + distance_sq(a.end, b.start);
     forward.min(reversed)
+}
+
+/// Whether two cell edges are the same segment, in either direction, within
+/// a tolerance proportional to their length.
+fn segments_coincide(a: UnmatchedEdge, b: UnmatchedEdge) -> bool {
+    let tolerance = current_edge_len(a).max(current_edge_len(b)).max(1.0) * 0.08;
+    segment_match_score(a, b).sqrt() <= tolerance
 }
 
 fn current_edge_len(edge: UnmatchedEdge) -> f32 {
@@ -1932,6 +1958,53 @@ mod tests {
         // the legacy path is a separate sentinel.
         assert!(VoronoiTopology::read_payload(&[0u8; 16]).is_none());
         assert!(VoronoiTopology::read_payload(&[0u8; 8]).is_none());
+    }
+
+    /// A topology edge is one physical seam: the two cell edges bound to it
+    /// must be the same segment. Binding it to two different segments gives a
+    /// tab with no matching blank and transplants one seam's outline onto
+    /// another.
+    #[test]
+    fn both_sides_of_every_topology_edge_are_the_same_segment() {
+        for (count, seed, aspect) in [
+            (50, 33, 1280.0 / 427.0),
+            (50, 104, 1280.0 / 427.0),
+            (100, 104, 1200.0 / 750.0),
+            (150, 60, 1280.0 / 686.0),
+            (100, 2683, 960.0 / 1280.0),
+            (100, 3, 16.0 / 9.0),
+        ] {
+            let topology = VoronoiTopology::try_new(count, seed, aspect).expect("voronoi");
+            let mut sides: HashMap<EdgeId, Vec<(Point, Point)>> = HashMap::new();
+            for cell in topology.layout.cells.iter() {
+                for edge in cell.edges.iter() {
+                    if let VoronoiCellEdgeKind::Interior(id) = edge.kind {
+                        sides.entry(id).or_default().push((edge.start, edge.end));
+                    }
+                }
+            }
+            assert_eq!(sides.len(), topology.edge_count() as usize);
+            for (id, sides) in sides {
+                let [(a_start, a_end), (b_start, b_end)] = sides[..] else {
+                    panic!("{count}/{seed}: edge {id:?} has {} sides", sides.len());
+                };
+                let forward = distance_sq(a_start, b_start) + distance_sq(a_end, b_end);
+                let reversed = distance_sq(a_start, b_end) + distance_sq(a_end, b_start);
+                let length = distance_sq(a_start, a_end).sqrt();
+                assert!(
+                    forward.min(reversed).sqrt() <= length * 0.08,
+                    "{count}/{seed}: edge {id:?} joins {a_start:?}-{a_end:?} to {b_start:?}-{b_end:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn voronoi_rejects_extreme_aspect_instead_of_panicking() {
+        for aspect in [2.0e11, 1.0e30, 1.0e-30] {
+            assert!(VoronoiTopology::try_new(50, 1, aspect).is_none());
+        }
+        assert!(VoronoiTopology::try_new(50, 1, 4096.0).is_some());
     }
 
     #[test]

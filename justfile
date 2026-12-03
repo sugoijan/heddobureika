@@ -1,5 +1,8 @@
 set dotenv-load
 set shell := ["bash", "-cu"]
+# Recipe arguments reach the shell as "$@", so pass-through arguments keep
+# their quoting (paths with spaces, globs) instead of being re-split.
+set positional-arguments
 
 ADMIN_TOKEN := env_var_or_default("ADMIN_TOKEN", env_var_or_default("ROOM_ADMIN_TOKEN", ""))
 #ROOM_WS_BASE_URL := env_var_or_default("ROOM_WS_BASE_URL", "ws://127.0.0.1:8787/ws")
@@ -244,7 +247,6 @@ create-room *args:
       exit 1; \
     fi; \
     base_url="${ROOM_WS_BASE_URL:-ws://127.0.0.1:{{WRANGLER_PORT}}/ws}"; \
-    set -- {{args}}; \
     if printf ' %s ' "$@" | grep -q -- ' --base-url '; then \
       cargo run -p heddobureika-cli -- rooms create --admin-token "$token" "$@"; \
     else \
@@ -262,7 +264,12 @@ recording-status room_id *args:
       exit 1; \
     fi; \
     base_url="${ROOM_WS_BASE_URL:-ws://127.0.0.1:{{WRANGLER_PORT}}/ws}"; \
-    cargo run -p heddobureika-cli -- rooms recording status --room-id "{{room_id}}" --admin-token "$token" --base-url "$base_url" "$@"
+    room_id="$1"; shift; \
+    if printf ' %s ' "$@" | grep -q -- ' --base-url '; then \
+      cargo run -p heddobureika-cli -- rooms recording status --room-id "$room_id" --admin-token "$token" "$@"; \
+    else \
+      cargo run -p heddobureika-cli -- rooms recording status --room-id "$room_id" --admin-token "$token" --base-url "$base_url" "$@"; \
+    fi
 
 # Run the admin CLI with the token/base-url from .dev.vars auto-filled.
 # Meant for room admin commands, e.g. `just cli rooms delete --room-id <ID>`.
@@ -277,7 +284,6 @@ cli *args:
       exit 1; \
     fi; \
     base_url="${ROOM_WS_BASE_URL:-ws://127.0.0.1:{{WRANGLER_PORT}}/ws}"; \
-    set -- {{args}}; \
     if ! printf ' %s ' "$@" | grep -q -- ' --admin-token '; then \
       set -- "$@" --admin-token "$token"; \
     fi; \
@@ -294,7 +300,7 @@ deploy-app:
       echo "Missing DEPLOY_PUBLIC_URL or DEPLOY_RSYNC_DEST. Set them in .env.local."; \
       exit 1; \
     fi; \
-    trunk build --release --public-url "$DEPLOY_PUBLIC_URL"; \
+    trunk build --release --public-url "$DEPLOY_PUBLIC_URL" && \
     rsync --progress -av --delete dist/ "$DEPLOY_RSYNC_DEST"
 
 deploy-worker:

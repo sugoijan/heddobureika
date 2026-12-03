@@ -32,12 +32,10 @@ If an older Corepack shim cannot launch pnpm 12, run `corepack disable pnpm` bef
 Dev tasks live in `justfile` (run `just --list`). Common flow:
 
 - `just dev-vars` (create `.dev.vars`)
-- `just web-dev` (run the frontend locally)
-- `just worker-dev` (run the worker locally via Miniflare)
-- `just room-create` (admin-activate a room)
+- `just dev` (run the worker, the frontend and the proxy locally)
+- `just create-room` (admin-activate a room)
   - If `.dev.vars` exists, `ADMIN_TOKEN` is loaded from it automatically.
-- `just mp-test` (integration test; requires `worker-dev` running and admin token set)
-- `just bot-run ROOM_ID --duration-secs 90` (run one heuristic bot client)
+- `just mp-test` (integration test; requires `just dev` running and admin token set)
 - `just recording-status ROOM_ID` (inspect durable command recording state)
 
 Frontend multiplayer config (optional):
@@ -97,35 +95,7 @@ The transport is in the portable [P2P crate](p2p/README.md). Default builds omit
 its dependencies and UI. If a P2P invite is opened in such a build, the app
 explains that P2P is unavailable instead of joining a saved server room.
 
-### Bot CLI + command recording
-
-Create a room, then run one or more bot processes (one process = one simulated player):
-
-Note: the bot is not good, like at all, it's slow and move pieces, and that's it.
-
-```bash
-cargo run -p heddobureika-cli -- rooms bot run \
-  --base-url ws://127.0.0.1:8787/ws \
-  --room-id ROOM123 \
-  --duration-secs 120
-
-# Optional: retune from a specific NDJSON trace (defaults are already tuned from a recorded run)
-cargo run -p heddobureika-cli -- rooms bot run \
-  --base-url ws://127.0.0.1:8787/ws \
-  --room-id ROOM123 \
-  --duration-secs 120 \
-  --imitate-from bot-run.ndjson
-
-# Optional: manually simulate network conditions for the bot process
-# (inbound/outbound base delay plus extra random jitter)
-cargo run -p heddobureika-cli -- rooms bot run \
-  --base-url ws://127.0.0.1:8787/ws \
-  --room-id ROOM123 \
-  --duration-secs 120 \
-  --net-in-delay-ms 120 \
-  --net-out-delay-ms 80 \
-  --net-jitter-ms 40
-```
+### Command recording
 
 Enable durable per-room command recording:
 

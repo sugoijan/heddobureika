@@ -54,6 +54,12 @@ struct BootSelection {
     entry: PuzzleCatalogEntry,
     grid_override: Option<GridChoice>,
     topology: Option<TopologySpec>,
+    /// Logical image size to boot with. Set when resuming a saved game, whose
+    /// size was fixed when it was created; `None` derives it from the current
+    /// "image max dimension" setting. Recomputing it for a saved game would
+    /// make the restore mismatch, and the save would then be overwritten,
+    /// whenever that setting changed in the meantime.
+    image_size: Option<(u32, u32)>,
     seed: Option<u32>,
     clear_hash: bool,
 }
@@ -196,6 +202,7 @@ fn resolve_boot_selection() -> Option<BootSelection> {
                     entry,
                     grid_override,
                     topology: None,
+                    image_size: None,
                     seed,
                     clear_hash: route.clear_hash,
                 });
@@ -238,6 +245,7 @@ fn resolve_saved_selection(clear_hash: bool) -> Option<BootSelection> {
                     entry,
                     grid_override,
                     topology: Some(topology_spec),
+                    image_size: Some((snapshot.puzzle.image_width, snapshot.puzzle.image_height)),
                     seed: None,
                     clear_hash,
                 });
@@ -252,6 +260,7 @@ fn resolve_saved_selection(clear_hash: bool) -> Option<BootSelection> {
                 entry,
                 grid_override,
                 topology: None,
+                image_size: None,
                 seed: None,
                 clear_hash,
             });
@@ -265,6 +274,7 @@ fn resolve_saved_selection(clear_hash: bool) -> Option<BootSelection> {
         entry,
         grid_override: None,
         topology: None,
+        image_size: None,
         seed: None,
         clear_hash,
     })
@@ -288,8 +298,9 @@ fn apply_selection(
     shape_seed: u32,
 ) {
     let max_dim = image_max_dim.clamp(IMAGE_MAX_DIMENSION_MIN, IMAGE_MAX_DIMENSION_MAX);
-    let (logical_w, logical_h) =
-        logical_image_size(selection.entry.width, selection.entry.height, max_dim);
+    let (logical_w, logical_h) = selection.image_size.unwrap_or_else(|| {
+        logical_image_size(selection.entry.width, selection.entry.height, max_dim)
+    });
     let grid = selection
         .grid_override
         .unwrap_or_else(|| default_grid_choice(logical_w, logical_h));
@@ -333,6 +344,7 @@ pub(crate) fn request_puzzle_change(
         entry,
         grid_override,
         topology: None,
+        image_size: None,
         seed: None,
         clear_hash: false,
     };

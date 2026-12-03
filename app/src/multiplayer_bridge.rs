@@ -16,10 +16,10 @@ use crate::sync_runtime;
 use crate::web::now_ms_u64;
 use heddobureika_core::{
     AngleDeg, ChunkAssembler, ClientId, ClientMsg, FlipState, GameRules, ImagePlacement,
-    MergePolicy, PRIVATE_ASSET_MAX_BYTES, PieceId, PlayableAction, PlayableGameSnapshot,
-    PlayableRoomUpdate, PlayableState, Pose2, Position2, PuzzleImageRef, PuzzleInfo,
-    PuzzleTopology, RestrictedPlayableAction, RoomControlUpdate, RoomPersistence, angle_matches,
-    safety_corrections_after_detach,
+    MergePolicy, OwnershipReason, PRIVATE_ASSET_MAX_BYTES, PieceId, PlayableAction,
+    PlayableGameSnapshot, PlayableRoomUpdate, PlayableState, Pose2, Position2, PuzzleImageRef,
+    PuzzleInfo, PuzzleTopology, RestrictedPlayableAction, RoomControlUpdate, RoomPersistence,
+    angle_matches, safety_corrections_after_detach,
 };
 
 const PENDING_POS_EPS: f32 = 0.02;
@@ -130,7 +130,11 @@ impl MultiplayerBridgeState {
             }
             SyncEvent::NeedInit => state.handle_need_init(),
             SyncEvent::Warning { minutes_idle } => state.handle_warning(minutes_idle),
-            SyncEvent::Ownership { anchor_id, owner } => state.handle_ownership(anchor_id, owner),
+            SyncEvent::Ownership {
+                anchor_id,
+                owner,
+                reason,
+            } => state.handle_ownership(anchor_id, owner, reason),
             SyncEvent::DropNotReady => state.handle_drop_not_ready(),
             SyncEvent::Error { code, message } => state.handle_error(code, message),
         });
@@ -169,6 +173,7 @@ impl MultiplayerBridgeState {
         _client_id: Option<ClientId>,
     ) {
         self.init_pending.set(!initialized);
+        sync_runtime::note_connected();
         if !sync_runtime::p2p_active() {
             crate::boot::note_room(&room_id);
         }
@@ -299,8 +304,8 @@ impl MultiplayerBridgeState {
         }
     }
 
-    fn handle_ownership(&self, anchor_id: u32, owner: Option<ClientId>) {
-        self.maybe_drop_drag_on_ownership(anchor_id, owner);
+    fn handle_ownership(&self, anchor_id: u32, owner: Option<ClientId>, reason: OwnershipReason) {
+        self.maybe_drop_drag_on_ownership(anchor_id, owner, reason);
     }
 
     fn handle_drop_not_ready(&self) {}
@@ -657,7 +662,12 @@ impl MultiplayerBridgeState {
             .map(|anchor| anchor as u32)
     }
 
-    fn maybe_drop_drag_on_ownership(&self, anchor_id: u32, owner: Option<ClientId>) {
+    fn maybe_drop_drag_on_ownership(
+        &self,
+        anchor_id: u32,
+        owner: Option<ClientId>,
+        reason: OwnershipReason,
+    ) {
         // Only interrupt the local drag (and clear our pending overlay)
         // when another client has actually taken the anchor. A release
         // update (`owner == None`) for our previous drag can arrive AFTER
@@ -679,7 +689,14 @@ impl MultiplayerBridgeState {
             (Some(_), None) => true,
             (None, _) => false,
         };
-        if !owned_by_other {
+        // The server expired our claim (no move for the whole lease) while we
+        // still hold the group. It ignores every later move and the final
+        // drop, so end the drag here instead of showing a placement that no
+        // one else will ever see.
+        let lease_expired = owner.is_none()
+            && reason == OwnershipReason::Timeout
+            && self.active_drag_anchor() == Some(anchor_id);
+        if !owned_by_other && !lease_expired {
             return;
         }
         let snapshot = self.core.snapshot();

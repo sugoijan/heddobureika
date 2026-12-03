@@ -35,7 +35,22 @@ fn replace_css_var(svg: &str, name: &str, value: &str) -> String {
     while let Some(start) = rest.find(&token) {
         result.push_str(&rest[..start]);
         let after_token = &rest[start + token.len()..];
-        let Some(end) = after_token.find(')') else {
+        // Match the closing parenthesis of this `var(`, skipping any nested
+        // ones in the fallback (e.g. `rgb(20, 19, 18)`).
+        let mut depth = 0usize;
+        let end = after_token.char_indices().find_map(|(idx, ch)| match ch {
+            '(' => {
+                depth += 1;
+                None
+            }
+            ')' if depth == 0 => Some(idx),
+            ')' => {
+                depth -= 1;
+                None
+            }
+            _ => None,
+        });
+        let Some(end) = end else {
             result.push_str(&rest[start..]);
             return result;
         };
@@ -151,6 +166,16 @@ mod tests {
         let svg = apply_favicon_palette(THEMED_TEMPLATE, true);
         assert!(svg.contains(".hb-favicon-bg { fill: #fff; }"));
         assert!(svg.contains(".hb-favicon-glyph { fill: #141312; }"));
+    }
+
+    #[test]
+    fn nested_fallback_is_replaced_whole() {
+        let svg = replace_css_var(
+            "a { fill: var(--hb-favicon-bg, rgb(20, 19, 18)); }",
+            "--hb-favicon-bg",
+            "#fff",
+        );
+        assert_eq!(svg, "a { fill: #fff; }");
     }
 
     #[test]

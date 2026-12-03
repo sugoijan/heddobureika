@@ -10,6 +10,7 @@ pub use crate::triangular_lattice::{TriDirection, TriLattice};
 use crate::ids::{EdgeId, PieceId};
 use crate::playable::{PlayableState, Pose2};
 use crate::rotation_step::{SymmetryStrength, symmetry_angles_60, symmetry_angles_90};
+use crate::traits::topology::piece_extents_from_edges;
 pub use crate::traits::topology::{FrameBounds, ImagePlacement, PieceOuterFeature, PuzzleTopology};
 use crate::units::{AngleDeg, LengthMm};
 
@@ -114,6 +115,35 @@ pub trait SerializableTopology: PuzzleTopology + Sized {
     }
 }
 
+/// Largest size a spec may declare. Specs arrive from peers and from stored
+/// data, and building one allocates per piece (Voronoi also iterates a
+/// layout), so the declared size is checked before anything is built. Well
+/// above the largest puzzle the app offers.
+pub const MAX_SPEC_PIECE_COUNT: u64 = 20_000;
+
+/// Reads the size a spec declares straight from its payload. A payload too
+/// short to tell passes here and is rejected by its topology's own decoder.
+fn spec_size_within_limit(spec: &TopologySpec) -> bool {
+    let field = |index: usize| -> Option<u64> {
+        let bytes = spec.payload.get(index * 4..index * 4 + 4)?;
+        Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
+    };
+    let product = |a: Option<u64>, b: Option<u64>| Some(a? * b?);
+    let declared = match spec.tag.as_str() {
+        GridTopology::TAG => product(field(0), field(1)),
+        <crate::hexagonal_topology::HexagonalTopology as SerializableTopology>::TAG => {
+            product(field(0), field(1))
+        }
+        // `(direction, lines, points)`: the lattice has on the order of
+        // `lines * points` vertices.
+        TriangularTessellationTopology::TAG => product(field(1), field(2)),
+        <crate::voronoi_topology::VoronoiTopology as SerializableTopology>::TAG => field(0),
+        tag if tag == crate::voronoi_topology::VoronoiTopology::legacy_tag() => field(0),
+        _ => None,
+    };
+    declared.is_none_or(|count| count <= MAX_SPEC_PIECE_COUNT)
+}
+
 /// The single dispatch site that interprets `TopologySpec::tag`. Every
 /// other consumer of `TopologySpec` should treat the spec as opaque and
 /// route through this function (or `PuzzleTopology::to_spec` for the
@@ -122,6 +152,9 @@ pub trait SerializableTopology: PuzzleTopology + Sized {
 /// Adding a new topology means: implement `SerializableTopology` on the
 /// new topology and add one match arm here.
 pub fn build_topology_from_spec(spec: &TopologySpec) -> Option<GenericTopology> {
+    if !spec_size_within_limit(spec) {
+        return None;
+    }
     match spec.tag.as_str() {
         GridTopology::TAG => GridTopology::read_payload(&spec.payload)
             .map(|t| Arc::new(t) as Arc<dyn PuzzleTopology>),
@@ -306,9 +339,26 @@ impl SerializableTopology for GridTopology {
     }
 }
 
+/// One pose unit per axis: the extent of a piece none of whose neighbours
+/// says otherwise.
+pub(crate) fn unit_extent_mm() -> (LengthMm, LengthMm) {
+    let unit = LengthMm::try_new(1.0).unwrap_or_default();
+    (unit, unit)
+}
+
 impl PuzzleTopology for GridTopology {
     fn to_spec(&self) -> TopologySpec {
         <Self as SerializableTopology>::to_spec(self)
+    }
+
+    /// Every cell spans one pose unit per axis, which is also what the
+    /// edge-scanning default arrives at.
+    fn piece_extent_mm(&self, _piece: PieceId) -> (LengthMm, LengthMm) {
+        unit_extent_mm()
+    }
+
+    fn typical_piece_extent_mm(&self) -> (LengthMm, LengthMm) {
+        unit_extent_mm()
     }
 
     fn piece_count(&self) -> u32 {
@@ -526,6 +576,8 @@ pub struct TriangularTessellationTopology {
     edges: Box<[(PieceId, PieceId)]>,
     /// Pose-unit extent `(width, height)` of the tiled rectangle.
     extent: (f32, f32),
+    /// Cached per-piece extents (see `piece_extents_from_edges`).
+    piece_extents: Box<[(LengthMm, LengthMm)]>,
 }
 
 impl TriangularTessellationTopology {
@@ -547,7 +599,7 @@ impl TriangularTessellationTopology {
             .map(|i| lattice.face_centroid(i))
             .collect();
         let edges = derive_triangular_edges(&lattice.faces);
-        Self {
+        let mut topology = Self {
             direction,
             lines,
             points,
@@ -557,7 +609,10 @@ impl TriangularTessellationTopology {
             centroids,
             edges,
             extent: lattice.extent,
-        }
+            piece_extents: Box::default(),
+        };
+        topology.piece_extents = piece_extents_from_edges(&topology);
+        topology
     }
 
     pub fn try_new(lines: u32, points: u32) -> Option<Self> {
@@ -749,6 +804,13 @@ fn derive_triangular_edges(faces: &[[usize; 3]]) -> Box<[(PieceId, PieceId)]> {
 impl PuzzleTopology for TriangularTessellationTopology {
     fn to_spec(&self) -> TopologySpec {
         <Self as SerializableTopology>::to_spec(self)
+    }
+
+    fn piece_extent_mm(&self, piece: PieceId) -> (LengthMm, LengthMm) {
+        self.piece_extents
+            .get(piece.as_usize())
+            .copied()
+            .unwrap_or_else(unit_extent_mm)
     }
 
     fn piece_count(&self) -> u32 {
@@ -1028,6 +1090,14 @@ impl<T: PuzzleTopology + ?Sized> PuzzleTopology for &T {
         (*self).canonical_position_in_pose_units(piece)
     }
 
+    fn piece_extent_mm(&self, piece: PieceId) -> (LengthMm, LengthMm) {
+        (*self).piece_extent_mm(piece)
+    }
+
+    fn typical_piece_extent_mm(&self) -> (LengthMm, LengthMm) {
+        (*self).typical_piece_extent_mm()
+    }
+
     fn build_render_geometry(
         &self,
         image_width: u32,
@@ -1122,6 +1192,14 @@ impl<T: PuzzleTopology + ?Sized> PuzzleTopology for Box<T> {
 
     fn canonical_position_in_pose_units(&self, piece: PieceId) -> Option<(f32, f32)> {
         self.as_ref().canonical_position_in_pose_units(piece)
+    }
+
+    fn piece_extent_mm(&self, piece: PieceId) -> (LengthMm, LengthMm) {
+        self.as_ref().piece_extent_mm(piece)
+    }
+
+    fn typical_piece_extent_mm(&self) -> (LengthMm, LengthMm) {
+        self.as_ref().typical_piece_extent_mm()
     }
 
     fn build_render_geometry(
@@ -1221,6 +1299,14 @@ impl<T: PuzzleTopology + ?Sized> PuzzleTopology for Rc<T> {
         self.as_ref().canonical_position_in_pose_units(piece)
     }
 
+    fn piece_extent_mm(&self, piece: PieceId) -> (LengthMm, LengthMm) {
+        self.as_ref().piece_extent_mm(piece)
+    }
+
+    fn typical_piece_extent_mm(&self) -> (LengthMm, LengthMm) {
+        self.as_ref().typical_piece_extent_mm()
+    }
+
     fn build_render_geometry(
         &self,
         image_width: u32,
@@ -1316,6 +1402,14 @@ impl<T: PuzzleTopology + ?Sized> PuzzleTopology for Arc<T> {
 
     fn canonical_position_in_pose_units(&self, piece: PieceId) -> Option<(f32, f32)> {
         self.as_ref().canonical_position_in_pose_units(piece)
+    }
+
+    fn piece_extent_mm(&self, piece: PieceId) -> (LengthMm, LengthMm) {
+        self.as_ref().piece_extent_mm(piece)
+    }
+
+    fn typical_piece_extent_mm(&self) -> (LengthMm, LengthMm) {
+        self.as_ref().typical_piece_extent_mm()
     }
 
     fn build_render_geometry(

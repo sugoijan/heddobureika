@@ -1476,3 +1476,132 @@ fn transform_action_frame_snaps_hexagonal_top_edge_rotated_to_bottom() {
     assert_approx(pose.y_mm(), extent_y);
     assert_approx(pose.rotation_degrees(), 180.0);
 }
+
+fn drop_group(playable: &mut PlayableState<GridTopology>, group: u32, x: f32, y: f32) {
+    let batch = playable.apply_action_with_snap(
+        PlayableAction::TranslateGroup {
+            group: heddobureika_game::GroupId(group),
+            drop_pos: Position2::try_from_mm(x, y).expect("finite position"),
+        },
+        None,
+        MergePolicy::KeepFixedGroup,
+    );
+    assert!(matches!(
+        batch.proposal.status,
+        ProposalApplyStatus::Accepted | ProposalApplyStatus::ActionOnly
+    ));
+}
+
+fn piece_xy(playable: &PlayableState<GridTopology>, piece: u32) -> (f32, f32) {
+    let pose = playable
+        .piece_world_pose(heddobureika_game::PieceId(piece))
+        .expect("piece pose");
+    (pose.x_mm(), pose.y_mm())
+}
+
+#[test]
+fn detach_leaves_unrelated_groups_where_they_are() {
+    let topology = GridTopology::try_new(4, 1).expect("valid grid");
+    let mut playable = PlayableState::new(LogicalState::new(topology), PlayRules::default());
+
+    // Piece 0 joins the resting piece 1, so the merged group keeps id 1 while
+    // its anchor (lowest piece) is 0.
+    drop_group(&mut playable, 1, 10.0, 5.0);
+    drop_group(&mut playable, 0, 9.03, 5.0);
+    let joined = playable
+        .logical
+        .group_of(heddobureika_game::PieceId(0))
+        .expect("group");
+    assert_eq!(
+        playable.logical.group_of(heddobureika_game::PieceId(1)),
+        Some(joined)
+    );
+    drop_group(&mut playable, joined.as_u32(), 20.0, 8.0);
+    assert_eq!(piece_xy(&playable, 0), (20.0, 8.0));
+    let z_before = playable.z_order.clone();
+
+    // An unrelated pair is joined and split again.
+    drop_group(&mut playable, 2, 40.0, 20.0);
+    drop_group(&mut playable, 3, 41.03, 20.0);
+    assert_eq!(
+        playable.logical.group_of(heddobureika_game::PieceId(2)),
+        playable.logical.group_of(heddobureika_game::PieceId(3))
+    );
+    let delta = playable.apply_restricted_action(RestrictedPlayableAction::DetachPieceAsGroup {
+        piece: heddobureika_game::PieceId(3),
+        target_pose: Pose2::try_from_mm_degrees(50.0, 30.0, 0.0).expect("finite"),
+        target_flip: FlipState::Normal,
+    });
+    assert!(delta.membership_changed);
+
+    assert_eq!(piece_xy(&playable, 0), (20.0, 8.0));
+    assert_eq!(piece_xy(&playable, 1), (21.0, 8.0));
+    assert_eq!(
+        playable.logical.group_of(heddobureika_game::PieceId(0)),
+        Some(joined),
+        "an untouched group keeps its id"
+    );
+    let joined_z =
+        |order: &[heddobureika_game::GroupId]| order.iter().position(|group| *group == joined);
+    assert_eq!(joined_z(&playable.z_order), joined_z(&z_before));
+    playable.validate().expect("valid after detach");
+}
+
+#[test]
+fn merge_keeps_fixed_group_pose_when_mover_holds_the_lowest_piece() {
+    let topology = GridTopology::try_new(4, 1).expect("valid grid");
+    let mut playable = PlayableState::new(LogicalState::new(topology), PlayRules::default());
+    drop_group(&mut playable, 1, 10.0, 5.0);
+    drop_group(&mut playable, 2, 11.03, 5.0);
+    assert_eq!(piece_xy(&playable, 2), (11.0, 5.0));
+
+    // Piece 0 arrives slightly tilted, within the rotation tolerance. It
+    // becomes the merged group's anchor, but must adopt the resting group's
+    // frame rather than tilt it.
+    let batch = playable.apply_action_with_snap(
+        PlayableAction::TransformGroupTo {
+            group: heddobureika_game::GroupId(0),
+            drop_pos: Position2::try_from_mm(9.0, 5.0).expect("finite position"),
+            drop_rotation: heddobureika_game::AngleDeg::try_new(4.0).expect("finite angle"),
+        },
+        None,
+        MergePolicy::KeepFixedGroup,
+    );
+    assert_eq!(batch.proposal.status, ProposalApplyStatus::Accepted);
+
+    for (piece, x) in [(0, 9.0), (1, 10.0), (2, 11.0)] {
+        let pose = playable
+            .piece_world_pose(heddobureika_game::PieceId(piece))
+            .expect("piece pose");
+        assert_approx(pose.x_mm(), x);
+        assert_approx(pose.y_mm(), 5.0);
+        assert_approx(pose.rotation_degrees(), 0.0);
+    }
+}
+
+/// The tilt of a border edge has to be measured in pixel-isotropic space. In
+/// the anisotropic pose units of a non-square grid a 2° tilt reads as about
+/// 4° at `aspect = 0.5`, which over-corrects the piece to -2°.
+#[test]
+fn frame_snap_straightens_a_tilted_edge_piece_on_non_square_grid() {
+    let topology = GridTopology::try_new(5, 3).expect("valid grid");
+    let mut playable = PlayableState::new(LogicalState::new(topology), PlayRules::default());
+    playable.set_piece_aspect_ratio(0.5);
+
+    let batch = playable.apply_action_with_snap(
+        PlayableAction::TransformGroupTo {
+            group: heddobureika_game::GroupId(2),
+            drop_pos: Position2::try_from_mm(2.85, 0.55).expect("finite"),
+            drop_rotation: heddobureika_game::AngleDeg::try_new(2.0).expect("finite"),
+        },
+        None,
+        MergePolicy::KeepFixedGroup,
+    );
+
+    assert_eq!(batch.proposal.status, ProposalApplyStatus::ActionOnly);
+    let pose = playable
+        .pose_of(heddobureika_game::GroupId(2))
+        .expect("group pose");
+    assert_approx(pose.rotation_degrees(), 0.0);
+    assert_approx(pose.y_mm(), 0.5);
+}

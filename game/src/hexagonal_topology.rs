@@ -29,8 +29,10 @@ use crate::rotation_step::{symmetry_angles_60, symmetry_angles_90};
 
 use crate::ids::{EdgeId, PieceId};
 use crate::playable::Pose2;
-use crate::topology::{RelativePose, SerializableTopology, TopologySpec};
-use crate::traits::topology::{FrameBounds, PieceOuterFeature, PuzzleTopology};
+use crate::topology::{RelativePose, SerializableTopology, TopologySpec, unit_extent_mm};
+use crate::traits::topology::{
+    FrameBounds, PieceOuterFeature, PuzzleTopology, piece_extents_from_edges,
+};
 use crate::units::{AngleDeg, LengthMm};
 
 const SQRT_3: f32 = 1.732_050_8;
@@ -74,6 +76,8 @@ pub struct HexagonalTopology {
     piece_kinds: Box<[HexPieceKind]>,
     edges: Box<[(PieceId, PieceId)]>,
     canonical_positions_mm: Box<[(LengthMm, LengthMm)]>,
+    /// Cached per-piece extents (see `piece_extents_from_edges`).
+    piece_extents: Box<[(LengthMm, LengthMm)]>,
 }
 
 impl HexagonalTopology {
@@ -146,7 +150,7 @@ impl HexagonalTopology {
             .map(|(a, b)| (PieceId(a), PieceId(b)))
             .collect();
 
-        Some(Self {
+        let mut topology = Self {
             cols,
             rows,
             aspect_ratio,
@@ -154,7 +158,10 @@ impl HexagonalTopology {
             piece_kinds: piece_kinds.into_boxed_slice(),
             edges: edges.into_boxed_slice(),
             canonical_positions_mm: canonical_positions_mm.into_boxed_slice(),
-        })
+            piece_extents: Box::default(),
+        };
+        topology.piece_extents = piece_extents_from_edges(&topology);
+        Some(topology)
     }
 
     pub fn try_new(cols: u32, rows: u32, aspect_ratio: f32) -> Option<Self> {
@@ -387,6 +394,13 @@ impl SerializableTopology for HexagonalTopology {
 impl PuzzleTopology for HexagonalTopology {
     fn to_spec(&self) -> TopologySpec {
         <Self as SerializableTopology>::to_spec(self)
+    }
+
+    fn piece_extent_mm(&self, piece: PieceId) -> (LengthMm, LengthMm) {
+        self.piece_extents
+            .get(piece.as_usize())
+            .copied()
+            .unwrap_or_else(unit_extent_mm)
     }
 
     fn piece_count(&self) -> u32 {

@@ -24,11 +24,21 @@ use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use rkyv::{Archive, Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use worker::wasm_bindgen::JsCast;
 use worker::*;
 
 const DEFAULT_ROOM_PATH_PREFIX: &str = "/ws/";
 const META_KEY: &str = "room_meta";
-const SNAPSHOT_KEY: &str = "playable_room_snapshot_v5";
+/// Single-value snapshot written by earlier builds. Still read so a room stored
+/// before chunking survives a deploy; removed on the next write.
+const LEGACY_SNAPSHOT_KEY: &str = "playable_room_snapshot_v5";
+const SNAPSHOT_CHUNK_COUNT_KEY: &str = "playable_room_snapshot_v5_chunks";
+const SNAPSHOT_CHUNK_KEY_PREFIX: &str = "playable_room_snapshot_v5_chunk_";
+/// Stored values are capped at 128 KiB, which a large puzzle's snapshot
+/// exceeds (about 35 bytes per piece), so it is split across several keys.
+const SNAPSHOT_CHUNK_BYTES: usize = 96 * 1024;
+/// A single storage call accepts at most 128 keys; one is the chunk count.
+const SNAPSHOT_MAX_CHUNKS: usize = 127;
 const ROOM_ID_KEY: &str = "room_id";
 const ASSET_STORAGE_CHUNK_BYTES: usize = 256 * 1024;
 const DEFAULT_RECORDING_MAX_EVENTS: u32 = 200_000;
@@ -257,6 +267,10 @@ struct RoomRuntime {
     pending_releases: HashMap<ClientId, i64>,
     assets: HashMap<String, StoredAsset>,
     pending_uploads: HashMap<ClientId, ChunkAssembler>,
+    /// Snapshot chunks currently in storage, so a smaller snapshot can drop
+    /// the tail of a larger one.
+    stored_snapshot_chunks: usize,
+    legacy_snapshot_stored: bool,
 }
 
 impl RoomRuntime {
@@ -270,8 +284,14 @@ impl RoomRuntime {
             pending_releases: HashMap::new(),
             assets: HashMap::new(),
             pending_uploads: HashMap::new(),
+            stored_snapshot_chunks: 0,
+            legacy_snapshot_stored: false,
         }
     }
+}
+
+fn snapshot_chunk_key(index: usize) -> String {
+    format!("{SNAPSHOT_CHUNK_KEY_PREFIX}{index}")
 }
 
 fn encode_stored_snapshot(snapshot: &PlayableGameSnapshot) -> Option<Vec<u8>> {
@@ -479,7 +499,6 @@ impl DurableObject for Room {
             return Response::error(ROOM_STATUS_GONE_BODY, 403);
         }
 
-        self.persist_room_id(room_id).await?;
         let auth = match self.authenticate_request(&req, room_id).await {
             Ok(auth) => auth,
             Err(response) => return Ok(response),
@@ -491,6 +510,10 @@ impl DurableObject for Room {
         if !activated && !is_admin {
             return Response::error("room not activated", 403);
         }
+        // Only once the request is known to be allowed in: anyone can sign a
+        // request for an arbitrary room id, and a room that is never activated
+        // never expires, so writing earlier would leave storage behind for good.
+        self.persist_room_id(room_id).await?;
 
         if !is_admin && self.has_active_client(client_id, false) {
             return Response::error("client already connected", 409);
@@ -767,11 +790,18 @@ impl Room {
 
         let storage = self.state.storage();
         let meta_bytes: Option<Vec<u8>> = storage.get(META_KEY).await?;
-        let snapshot_bytes: Option<Vec<u8>> = storage.get(SNAPSHOT_KEY).await?;
+        let stored_chunks: Option<u32> = storage.get(SNAPSHOT_CHUNK_COUNT_KEY).await?;
+        let stored_chunks = stored_chunks.map(|count| count as usize);
+        let snapshot_bytes = match stored_chunks {
+            Some(count) => self.load_snapshot_chunks(count).await?,
+            None => storage.get::<Vec<u8>>(LEGACY_SNAPSHOT_KEY).await?,
+        };
         let room_id: Option<String> = storage.get(ROOM_ID_KEY).await?;
 
         let mut inner = self.inner.borrow_mut();
         inner.loaded = true;
+        inner.stored_snapshot_chunks = stored_chunks.unwrap_or(0);
+        inner.legacy_snapshot_stored = stored_chunks.is_none() && snapshot_bytes.is_some();
         if let Some(bytes) = meta_bytes {
             if let Some(meta) = decode::<RoomMeta>(&bytes) {
                 inner.meta = meta;
@@ -1604,20 +1634,12 @@ impl Room {
                 return Ok(());
             }
         };
-        {
-            let mut inner = self.inner.borrow_mut();
-            let next_seq = inner
-                .authority
-                .snapshot()
-                .map(|live| live.seq.saturating_add(1))
-                .unwrap_or(0);
-            set_playable_snapshot_seq(&mut snapshot, next_seq);
-            inner.authority.set_snapshot(snapshot.clone());
-        }
+        let releases = self.replace_live_snapshot(&mut snapshot);
 
         self.touch_command(now, true).await?;
         self.persist_snapshot_if_needed().await?;
         self.broadcast(&state_msg_from_snapshot(&snapshot))?;
+        self.broadcast_releases(&releases);
         self.schedule_alarm().await?;
         Ok(())
     }
@@ -1816,21 +1838,13 @@ impl Room {
                 return Ok(());
             }
         };
-        {
-            let mut inner = self.inner.borrow_mut();
-            let next_seq = inner
-                .authority
-                .snapshot()
-                .map(|live| live.seq.saturating_add(1))
-                .unwrap_or(0);
-            set_playable_snapshot_seq(&mut snapshot, next_seq);
-            inner.authority.set_snapshot(snapshot.clone());
-        }
+        let releases = self.replace_live_snapshot(&mut snapshot);
 
         let _ = self.send_server_msg(&ws, &ServerMsg::UploadAck { hash: hash.clone() });
         self.touch_command(now, true).await?;
         self.persist_snapshot_if_needed().await?;
         self.broadcast(&state_msg_from_snapshot(&snapshot))?;
+        self.broadcast_releases(&releases);
         self.schedule_alarm().await?;
         Ok(())
     }
@@ -1874,20 +1888,12 @@ impl Room {
                 return Ok(());
             }
         };
-        {
-            let mut inner = self.inner.borrow_mut();
-            let next_seq = inner
-                .authority
-                .snapshot()
-                .map(|live| live.seq.saturating_add(1))
-                .unwrap_or(0);
-            set_playable_snapshot_seq(&mut snapshot, next_seq);
-            inner.authority.set_snapshot(snapshot.clone());
-        }
+        let releases = self.replace_live_snapshot(&mut snapshot);
 
         self.touch_command(now, true).await?;
         self.persist_snapshot_if_needed().await?;
         self.broadcast(&state_msg_from_snapshot(&snapshot))?;
+        self.broadcast_releases(&releases);
         self.schedule_alarm().await?;
         Ok(())
     }
@@ -1924,20 +1930,12 @@ impl Room {
                 return Ok(());
             }
         };
-        {
-            let mut inner = self.inner.borrow_mut();
-            let next_seq = inner
-                .authority
-                .snapshot()
-                .map(|live| live.seq.saturating_add(1))
-                .unwrap_or(0);
-            set_playable_snapshot_seq(&mut snapshot, next_seq);
-            inner.authority.set_snapshot(snapshot.clone());
-        }
+        let releases = self.replace_live_snapshot(&mut snapshot);
 
         self.touch_command(now, true).await?;
         self.persist_snapshot_if_needed().await?;
         self.broadcast(&state_msg_from_snapshot(&snapshot))?;
+        self.broadcast_releases(&releases);
         self.schedule_alarm().await?;
         Ok(())
     }
@@ -2172,7 +2170,9 @@ impl Room {
             return Ok(());
         }
 
-        if snapshot.puzzle.image_width == 0
+        if snapshot.version != heddobureika_core::PLAYABLE_GAME_SNAPSHOT_VERSION
+            || snapshot.puzzle.topology != snapshot.state.topology
+            || snapshot.puzzle.image_width == 0
             || snapshot.puzzle.image_height == 0
             || snapshot.puzzle.piece_count() == 0
             || snapshot.restore_playable_from_spec().is_err()
@@ -2335,16 +2335,40 @@ impl Room {
             return Ok(());
         };
         self.touch_command(now, effects.full_state).await?;
-        self.persist_snapshot_if_needed().await?;
+        // Broadcast before persisting: the in-memory state has already moved,
+        // so a storage failure must not leave clients without the update.
+        let mut final_broadcast = Ok(());
         let count = effects.events.len();
         for (index, event) in effects.events.iter().enumerate() {
             let result = self.broadcast(event);
             if propagate_final && index + 1 == count {
-                result?;
+                final_broadcast = result;
             }
         }
+        self.persist_snapshot_if_needed().await?;
+        final_broadcast?;
         self.schedule_alarm().await?;
         Ok(())
+    }
+
+    /// Installs `snapshot` as the room's next state, stamping it with the next
+    /// seq. Returns the release events for the claims the swap dropped; clients
+    /// keep their ownership map across a `State`, so these must follow it.
+    fn replace_live_snapshot(&self, snapshot: &mut PlayableGameSnapshot) -> Vec<ServerMsg> {
+        let mut inner = self.inner.borrow_mut();
+        let next_seq = inner
+            .authority
+            .snapshot()
+            .map(|live| live.seq.saturating_add(1))
+            .unwrap_or(0);
+        set_playable_snapshot_seq(snapshot, next_seq);
+        inner.authority.replace_snapshot(snapshot.clone())
+    }
+
+    fn broadcast_releases(&self, releases: &[ServerMsg]) {
+        for event in releases {
+            let _ = self.broadcast(event);
+        }
     }
 
     fn release_by_client(&self, client_id: ClientId, reason: OwnershipReason) -> Result<()> {
@@ -2396,10 +2420,81 @@ impl Room {
         if matches!(persistence, RoomPersistence::Durable) {
             if let Some(snapshot) = snapshot {
                 if let Some(bytes) = encode_stored_snapshot(&snapshot) {
-                    self.state.storage().put(SNAPSHOT_KEY, bytes).await?;
+                    self.store_snapshot_chunks(&bytes).await?;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Writes the encoded snapshot as raw byte chunks plus their count in one
+    /// atomic call, then drops whatever an earlier, larger write left behind.
+    async fn store_snapshot_chunks(&self, bytes: &[u8]) -> Result<()> {
+        let count = bytes.len().div_ceil(SNAPSHOT_CHUNK_BYTES);
+        if count > SNAPSHOT_MAX_CHUNKS {
+            return Err(Error::RustError("snapshot too large to store".to_string()));
+        }
+        let entries = js_sys::Object::new();
+        for (index, chunk) in bytes.chunks(SNAPSHOT_CHUNK_BYTES).enumerate() {
+            js_sys::Reflect::set(
+                &entries,
+                &snapshot_chunk_key(index).into(),
+                &js_sys::Uint8Array::from(chunk).into(),
+            )?;
+        }
+        js_sys::Reflect::set(
+            &entries,
+            &SNAPSHOT_CHUNK_COUNT_KEY.into(),
+            &(count as u32).into(),
+        )?;
+        let storage = self.state.storage();
+        storage.put_multiple_raw(entries).await?;
+
+        let (previous, legacy) = {
+            let mut inner = self.inner.borrow_mut();
+            let previous = std::mem::replace(&mut inner.stored_snapshot_chunks, count);
+            let legacy = std::mem::take(&mut inner.legacy_snapshot_stored);
+            (previous, legacy)
+        };
+        let mut stale: Vec<String> = (count..previous).map(snapshot_chunk_key).collect();
+        if legacy {
+            stale.push(LEGACY_SNAPSHOT_KEY.to_string());
+        }
+        if !stale.is_empty() {
+            storage.delete_multiple(stale).await?;
+        }
+        Ok(())
+    }
+
+    /// Reassembles a chunked snapshot. A missing or malformed chunk yields
+    /// `None`, the same as having no stored snapshot.
+    async fn load_snapshot_chunks(&self, count: usize) -> Result<Option<Vec<u8>>> {
+        if count == 0 || count > SNAPSHOT_MAX_CHUNKS {
+            return Ok(None);
+        }
+        let keys: Vec<String> = (0..count).map(snapshot_chunk_key).collect();
+        let chunks = self.state.storage().get_multiple(keys.clone()).await?;
+        let mut bytes = Vec::new();
+        for key in keys {
+            let value = chunks.get(&key.into());
+            let Some(chunk) = value.dyn_ref::<js_sys::Uint8Array>() else {
+                return Ok(None);
+            };
+            bytes.extend_from_slice(&chunk.to_vec());
+        }
+        Ok(Some(bytes))
+    }
+
+    async fn delete_stored_snapshot(&self) -> Result<()> {
+        let count = {
+            let mut inner = self.inner.borrow_mut();
+            inner.legacy_snapshot_stored = false;
+            std::mem::take(&mut inner.stored_snapshot_chunks)
+        };
+        let mut keys: Vec<String> = (0..count).map(snapshot_chunk_key).collect();
+        keys.push(SNAPSHOT_CHUNK_COUNT_KEY.to_string());
+        keys.push(LEGACY_SNAPSHOT_KEY.to_string());
+        self.state.storage().delete_multiple(keys).await?;
         Ok(())
     }
 
@@ -2414,10 +2509,18 @@ impl Room {
     async fn schedule_alarm(&self) -> Result<()> {
         let now = now_ms();
         let has_clients = !self.state.get_websockets().is_empty();
-        let (last_command_at, last_full_state_at, has_snapshot, ownership_expiry, pending_releases) = {
+        let (
+            last_command_at,
+            last_warning_at,
+            last_full_state_at,
+            has_snapshot,
+            ownership_expiry,
+            pending_releases,
+        ) = {
             let inner = self.inner.borrow();
             (
                 inner.meta.last_command_at,
+                inner.meta.last_warning_at,
                 inner.meta.last_full_state_at,
                 inner.authority.snapshot().is_some(),
                 inner.authority.next_ownership_expiry(),
@@ -2430,14 +2533,11 @@ impl Room {
         if let Some(last_command_at) = last_command_at {
             let warn_at = last_command_at + INACTIVITY_WARNING_MS;
             let expire_at = last_command_at + INACTIVITY_EXPIRE_MS;
-            next_at = Some(match next_at {
-                Some(current) => current.min(warn_at),
-                None => warn_at,
-            });
-            next_at = Some(match next_at {
-                Some(current) => current.min(expire_at),
-                None => expire_at,
-            });
+            // Once the warning is out only expiry remains. Scheduling for the
+            // already-past `warn_at` would re-fire the alarm immediately, in a
+            // loop, until the room expires.
+            let warning_pending = last_warning_at.is_none_or(|sent| sent < warn_at);
+            next_at = Some(if warning_pending { warn_at } else { expire_at });
         }
 
         if has_snapshot && has_clients {
@@ -2487,7 +2587,7 @@ impl Room {
         };
 
         self.persist_meta().await?;
-        let _ = self.state.storage().delete(SNAPSHOT_KEY).await;
+        let _ = self.delete_stored_snapshot().await;
         if matches!(persistence, RoomPersistence::Durable) {
             let _ = self.clear_assets().await;
         }
@@ -3138,6 +3238,12 @@ impl CommandStore {
     ) -> std::result::Result<CommandStoreAppendResponse, String> {
         let mut config = self.load_config()?;
         if !config.enabled {
+            // Recording that stopped at the cap keeps counting what it misses;
+            // one that was switched off by the admin does not.
+            if config.capped {
+                config.dropped_events = config.dropped_events.saturating_add(1);
+                self.save_config(&config)?;
+            }
             return Ok(CommandStoreAppendResponse {
                 accepted: false,
                 capped: config.capped,

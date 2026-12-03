@@ -1313,6 +1313,16 @@ impl AppCore {
         state.active_id = None;
     }
 
+    /// Marks the drag in progress as not a click. For drags the user did not
+    /// release: one cut short by a second finger starting a pinch or by a
+    /// cancelled pointer would otherwise end as a quick tap and rotate or
+    /// flip the piece.
+    pub(crate) fn suppress_drag_click(&self) {
+        if let Some(drag) = self.state.borrow_mut().drag_state.as_mut() {
+            drag.click_gesture.disarm();
+        }
+    }
+
     pub(crate) fn cancel_drag(&self) {
         let mut state = self.state.borrow_mut();
         if state.drag_state.is_none() {
@@ -2172,8 +2182,12 @@ pub(crate) fn random_shape_seed() -> u32 {
 fn time_nonce(previous: u32) -> u32 {
     #[cfg(target_arch = "wasm32")]
     {
-        let now = Date::now() as u32;
-        splitmix32(now ^ previous.wrapping_add(0x9E37_79B9))
+        // Epoch milliseconds do not fit in `u32` and a direct float cast
+        // saturates to the same value every time, so truncate through `u64`
+        // and mix in real entropy as well.
+        let now = Date::now() as u64 as u32;
+        let random = (js_sys::Math::random() * 4_294_967_296.0) as u64 as u32;
+        splitmix32(now ^ random ^ previous.wrapping_add(0x9E37_79B9))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

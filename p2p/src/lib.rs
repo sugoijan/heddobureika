@@ -575,6 +575,13 @@ impl Host {
             return ServerFrame::Reset(self.state(actor, true));
         }
         let select = matches!(command, ClientMsg::Select { .. });
+        // An honest client routinely sends these as no-ops (shift-dragging a
+        // loose piece, sending back a group already at its depth). Its state
+        // still matches, so a reset would only cancel the drag in progress.
+        let may_be_noop = matches!(
+            command,
+            ClientMsg::Detach { .. } | ClientMsg::SendToBack { .. }
+        );
         if let Some(effects) = self.authority.apply_exclusive(actor, command, now) {
             if select {
                 sequence.granted = claim;
@@ -583,6 +590,8 @@ impl Host {
                 sequence.granted = 0;
             }
             ServerFrame::Events(effects.events)
+        } else if may_be_noop && self.authority.ownerships().any(|o| o.owner_id == actor) {
+            ServerFrame::Events(Vec::new())
         } else {
             ServerFrame::Reset(self.state(actor, true))
         }

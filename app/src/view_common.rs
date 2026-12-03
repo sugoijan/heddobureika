@@ -67,6 +67,9 @@ pub(crate) const PREVIEW_MIN_VISIBLE_FRAC: f32 = 0.35;
 pub(crate) const PREVIEW_MOMENTUM_DECAY: f32 = 8.0;
 pub(crate) const PREVIEW_VELOCITY_EPS: f32 = 10.0;
 pub(crate) const PREVIEW_VELOCITY_SMOOTH: f32 = 0.25;
+/// Longest pause between the last pointer move and release that still counts
+/// as throwing the preview box.
+pub(crate) const PREVIEW_FLING_MAX_REST_MS: f32 = 80.0;
 pub(crate) const PREVIEW_FIT_PADDING_RATIO: f32 = 0.02;
 
 const UI_DEBUG_FONT_RATIO: f32 = 0.02;
@@ -1303,12 +1306,20 @@ impl ViewShell {
                 return false;
             }
         }
+        let now = now_ms();
         let was_resize = matches!(drag.kind(), PreviewDragKind::Resize);
+        // Velocity is only refreshed by pointer moves. If the pointer has been
+        // resting since the last one, the box was placed, not thrown.
+        let was_resting = matches!(
+            drag,
+            PreviewDragState::Move { last_ms, .. }
+                if !(0.0..=PREVIEW_FLING_MAX_REST_MS).contains(&(now - *last_ms))
+        );
         drag_ref.take();
-        if was_resize {
+        if was_resize || was_resting {
             self.preview_velocity.set([0.0, 0.0]);
         }
-        self.preview_motion_last_ms.set(now_ms());
+        self.preview_motion_last_ms.set(now);
         true
     }
 

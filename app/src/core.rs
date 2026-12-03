@@ -81,7 +81,6 @@ pub(crate) const AUTO_PAN_SPEED_RATIO_MAX: f32 = 2.0;
 pub(crate) const AUTO_PAN_SPEED_RATIO_DEFAULT: f32 = 1.0;
 pub(crate) const CLICK_MOVE_RATIO: f32 = 0.01;
 pub(crate) const TOUCH_DRAG_SLOP_PX: f32 = 4.0;
-pub(crate) const RUBBER_BAND_RATIO: f32 = 0.35;
 pub(crate) const TAB_WIDTH_MIN: f32 = 0.2;
 pub(crate) const TAB_WIDTH_MAX: f32 = 0.72;
 pub(crate) const TAB_DEPTH_MIN: f32 = 0.2;
