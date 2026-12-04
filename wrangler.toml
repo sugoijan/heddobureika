@@ -1,5 +1,5 @@
 name = "heddobureika-worker"
-main = "worker/build/worker/shim.mjs"
+main = "worker/build/index.js"
 compatibility_date = "2026-01-26"
 workers_dev = true
 

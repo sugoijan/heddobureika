@@ -12,6 +12,7 @@ Current puzzles:
 - `zoe-assassin`: [source art here](https://x.com/zoe_IRIAM/status/2055778795991515182)
 - `zoe-potter`: [source art here](https://x.com/zoe_IRIAM/status/1933655531409060301)
 - `zoe-samurai`: [source art here](https://x.com/zoe_IRIAM/status/1907209022752878958)
+- `zoe-winter`: [source art here](https://x.com/zoe_IRIAM/status/2128308237283774723)
 - `raora-by-noy`: [source art here](https://x.com/Ururuka_Noy/status/1880853322875421148)
 
 Catalog lives in `puzzles/catalog.toml`. Override it by setting `PUZZLE_CATALOG_PATH` in `.env.local`.
