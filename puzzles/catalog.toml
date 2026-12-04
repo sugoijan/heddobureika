@@ -1,4 +1,9 @@
 [[puzzles]]
+label = "Zoe Winter"
+slug = "zoe-winter"
+src = "puzzles/zoe-winter.jpg"
+
+[[puzzles]]
 label = "Zoe Summer"
 slug = "zoe-summer"
 src = "puzzles/zoe-summer.jpg"
